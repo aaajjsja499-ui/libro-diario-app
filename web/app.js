@@ -821,11 +821,11 @@ async function vistaPrestamo(pr, opciones = {}) {
           <label>Monto a exonerar <input name="exonerada" inputmode="numeric" autocomplete="off"></label>
           <label>Motivo <input name="motivo" maxlength="500" autocomplete="off"></label>
           <p class="pista">El importe que entrega el cliente baja en lo que se exonera. Queda con tu nombre y el motivo.</p></details>` : ""}
-        ${p.estado === "en_negociacion" ? `<fieldset class="excusa"><legend>Excusa del cliente, si el pago no cancela el préstamo</legend>
-          <label>Excusa <select name="excusa"><option value="">El pago cancela el préstamo (sin excusa)</option>
+        <fieldset class="excusa"><legend>Excusa del cliente, si es un pago parcial</legend>
+          <label>Excusa <select name="excusa"><option value="">${p.estado === "en_negociacion" ? "El pago cancela el préstamo (sin excusa)" : "Paga completo (sin excusa)"}</option>
             ${Object.entries(EXCUSAS_PARCIAL).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("")}</select></label>
           <label>Detalle <input name="excusa_detalle" maxlength="300" autocomplete="off" placeholder="Opcional; con «Otra», obligatorio"></label>
-          <p class="pista">Está en negociación: si paga solo una parte, hay que anotar la excusa que dio. Queda en el pago con tu nombre.</p></fieldset>` : ""}
+          <p class="pista">${p.estado === "en_negociacion" ? "Está en negociación: si paga solo una parte, hay que anotar la excusa que dio." : "Si paga menos que la cuota, o quedan cuotas vencidas sin pagar, es un pago parcial: hay que anotar la excusa que dio."} Queda en el pago con tu nombre.</p></fieldset>
         <div><button type="submit">Registrar pago</button></div></form>`;
     const nombre = clientes.get(p.cliente_id)?.nombre ?? "-";
     formulario($("#f-pago"), "pago_registrar", (fd) => {
@@ -869,10 +869,13 @@ async function vistaPrestamo(pr, opciones = {}) {
       if (d.mora_exonerada) {
         filas.push(["Mora exonerada", fmt(d.mora_exonerada), "ambar"], ["Motivo", d.motivo_exoneracion]);
       }
+      const pareceParcial = p.estado === "en_negociacion" ? null : c && aPagarHoy(c) > 0 ? d.importe + (d.mora_exonerada ?? 0) < aPagarHoy(c) : null;
       if (d.excusa) {
         filas.push(["Pago parcial, excusa", EXCUSAS_PARCIAL[d.excusa], "ambar"]);
         if (d.excusa_detalle) filas.push(["Detalle", d.excusa_detalle]);
-        alertas.push(["Si este pago cancela el préstamo, la base lo frena: en ese caso va sin excusa.", "ambar"]);
+        alertas.push([p.estado === "en_negociacion" ? "Si este pago cancela el préstamo, la base lo frena: en ese caso va sin excusa." : "Si este pago completa la cuota, deja al día o cancela el préstamo, la base lo frena: en ese caso va sin excusa.", "ambar"]);
+      } else if (pareceParcial) {
+        alertas.push([`Parece un pago parcial (menos de ${fmt(aPagarHoy(c))}): sin la excusa del cliente, la base no lo registra. Volvé y elegila.`, "ambar"]);
       }
       if (c && atraso && d.importe + (d.mora_exonerada ?? 0) < aPagarHoy(c)) {
         alertas.push([`No alcanza para quedar al día (${fmt(aPagarHoy(c))}): el préstamo sigue atrasado.`, "ambar"]);
@@ -1101,7 +1104,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.25";
+export const VERSION_APP = "0.26";
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
 const FRECUENCIA = { mensual: "Mensual", quincenal: "Quincenal", semanal: "Semanal" };
 const DIAS_PERIODO = { mensual: 30, quincenal: 15, semanal: 7 };
