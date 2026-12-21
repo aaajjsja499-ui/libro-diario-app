@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Libro Diario (prueba)</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#1f4e79">
+  <link rel="stylesheet" href="estilos.css">
+</head>
+<body>
+  <header>
+    <h1>Libro Diario <span class="marca">prueba</span></h1>
+    <nav id="menu" hidden>
+      <button data-vista="inicio">Inicio</button>
+      <button data-vista="cobros">Cobros</button>
+      <button data-vista="prestamos">Préstamos</button>
+      <button data-vista="clientes">Clientes</button>
+      <button data-vista="caja">Caja</button>
+      <button data-vista="copia">Copia del día</button>
+    </nav>
+    <button id="salir" class="salir" hidden>Salir</button>
+  </header>
+  <div id="aviso" role="status" hidden></div>
+  <main id="contenido"></main>
+  <footer>Datos de prueba. No cargar datos reales.</footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

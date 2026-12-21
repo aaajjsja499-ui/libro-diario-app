@@ -1,0 +1,10 @@
+{
+  "name": "Libro Diario (prueba)",
+  "short_name": "Libro Diario",
+  "lang": "es",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1f4e79",
+  "icons": [{ "src": "icono.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

@@ -1,0 +1,2510 @@
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.120.0";
+import { SUPABASE_CLAVE_PUBLICABLE, SUPABASE_URL } from "./config.js";
+const sb = createClient(SUPABASE_URL, SUPABASE_CLAVE_PUBLICABLE);
+const $ = (s, r = document) => r.querySelector(s);
+const contenido = $("#contenido");
+const fmt = (n) => n === null || n === void 0 ? "-" : Number(n).toLocaleString("es-PY");
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+function aviso(texto, tipo = "ok") {
+  const a = $("#aviso");
+  a.textContent = texto;
+  a.className = tipo;
+  a.hidden = !texto;
+  if (texto) a.scrollIntoView({ block: "nearest" });
+}
+async function comando(operacion, command_id, datos, opciones = {}) {
+  const { data: s } = await sb.auth.getSession();
+  const r = await fetch(`${SUPABASE_URL}/functions/v1/comando`, {
+    method: "POST",
+    keepalive: opciones.keepalive === true,
+    // v0.17: la gestion sigue aunque WhatsApp tape la pagina
+    headers: {
+      "Content-Type": "application/json",
+      apikey: SUPABASE_CLAVE_PUBLICABLE,
+      Authorization: `Bearer ${s.session?.access_token ?? ""}`
+    },
+    body: JSON.stringify({ operacion, command_id, datos })
+  });
+  let cuerpo = {};
+  try {
+    cuerpo = await r.json();
+  } catch {
+  }
+  if (!r.ok || !cuerpo.ok) {
+    const det = cuerpo.detalle ? ` (${cuerpo.detalle})` : "";
+    throw new Error(`${cuerpo.mensaje ?? "No se pudo completar la operacion."}${det}`);
+  }
+  return cuerpo.resultado;
+}
+function formulario(form, operacion, armarDatos, alTerminar, revisar) {
+  let cmd = crypto.randomUUID();
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const boton = form.querySelector("button[type=submit]");
+    boton.disabled = true;
+    aviso("");
+    try {
+      const datos = armarDatos(new FormData(form));
+      if (revisar && !await revisar(datos)) return;
+      const resultado = await comando(operacion, cmd, datos);
+      cmd = crypto.randomUUID();
+      aviso("Listo.");
+      await alTerminar(resultado);
+    } catch (err) {
+      aviso(err.message, "error");
+    } finally {
+      boton.disabled = false;
+    }
+  });
+}
+function revisarAntes({ titulo, filas, alertas = [], confirmar }) {
+  return new Promise((resolver) => {
+    const fondo = document.createElement("div");
+    fondo.className = "revision-fondo";
+    fondo.innerHTML = `<div class="revision" role="dialog" aria-modal="true" aria-labelledby="rev-titulo">
+      <h3 id="rev-titulo">${esc(titulo)}</h3>
+      <div class="datos">${filas.map(([t, v, c]) => `<span>${esc(t)}</span><span${c ? ` class="t-${c}"` : ""}>${esc(v)}</span>`).join("")}</div>
+      ${alertas.map(([t, c]) => `<p class="alerta a-${c}">${esc(t)}</p>`).join("")}
+      <div class="botones"><button type="button" class="secundario" data-r="no">Corregir</button>
+        <button type="button" data-r="si"${alertas.some(([, c]) => c === "rojo") ? ' class="peligro"' : ""}>${esc(confirmar)}</button></div></div>`;
+    const cerrar = (r) => {
+      document.removeEventListener("keydown", tecla);
+      fondo.remove();
+      resolver(r);
+    };
+    const tecla = (e) => {
+      if (e.key === "Escape") cerrar(false);
+    };
+    fondo.addEventListener("click", (e) => {
+      if (e.target === fondo) return cerrar(false);
+      const b = e.target.closest("button[data-r]");
+      if (b) cerrar(b.dataset.r === "si");
+    });
+    document.addEventListener("keydown", tecla);
+    document.body.appendChild(fondo);
+    fondo.querySelector('button[data-r="no"]').focus();
+  });
+}
+async function margenCliente(cl, excluir) {
+  const prs = await leer(sb.rpc("ficha_prestamos_cliente", { p_cliente_id: cl }));
+  const calle = prs.filter((x) => x.en_la_calle);
+  const aprob = prs.filter((x) => x.estado === "aprobado" && x.prestamo_id !== excluir);
+  const capital = calle.reduce((s, x) => s + Number(x.saldo_capital ?? 0), 0);
+  const aprobado = aprob.reduce((s, x) => s + Number(x.monto ?? 0), 0);
+  const activos = calle.length + aprob.length;
+  return { capital, aprobado, activos, maximo: Math.max(0, PARAM.tope_cliente - capital - aprobado), libres: PARAM.max_prestamos - activos };
+}
+let PARAM = {
+  primer_max: 2e5,
+  primer_excepcion_max: 5e5,
+  tope_cliente: 1e6,
+  max_prestamos: 3,
+  max_cuotas: 6,
+  dias_aprobacion: 30,
+  dias_evaluacion: 15,
+  meses_revision: 12,
+  edad_minima: 18,
+  antig_dependiente_meses: 3,
+  antig_independiente_meses: 6
+};
+const TIPOS_CLIENTE = {
+  DEPENDIENTE: "Dependiente (trabaja para otro)",
+  INDEPENDIENTE_FORMAL: "Independiente formal (con RUC)",
+  INDEPENDIENTE_INFORMAL: "Independiente informal"
+};
+const RESULTADOS_VISITA = { CONFIRMADO: "Confirmado: vive ahí", INCONSISTENTE: "Inconsistente", NO_REALIZADA: "No se pudo hacer" };
+const RAZONES_CIERRE = { NO_SE_PRESTA: "No se presta (lo decide el negocio)", CLIENTE_DESISTIO: "El cliente desistió" };
+const REGLAS = {
+  PRIMER_PRESTAMO: "Primer préstamo",
+  PRIMER_PRESTAMO_MAYOR: "Primer préstamo, excepción mayor",
+  CUOTAS: "Más cuotas",
+  TOPE_CLIENTE: "Tope del cliente",
+  CI_VENCIDA: "CI vencida",
+  ANTIGUEDAD: "Antigüedad",
+  REVISION_VENCIDA: "Ficha sin revisar",
+  CAMBIO_CONDICIONES: "Cambio de tasa o frecuencia"
+};
+const EXCEPCIONES = ["CI_VENCIDA", "ANTIGUEDAD", "REVISION_VENCIDA"];
+const MOTIVO_MIN = 10;
+const EXCUSAS_PARCIAL = {
+  FALLECIMIENTO_FAMILIAR_DIRECTO: "Falleció un familiar directo (madre, padre, hijos, hermanos)",
+  FALLECIMIENTO_FAMILIAR_INDIRECTO: "Falleció otro familiar",
+  REPOSO_MEDICO: "Reposo médico",
+  ACCIDENTE_LABORAL: "Accidente laboral",
+  ACCIDENTE_TRANSITO: "Accidente de tránsito",
+  OLVIDO: "Se olvidó",
+  NO_PRESENTO_EXCUSA: "No dio ninguna excusa",
+  OTRA: "Otra (escribí cuál)"
+};
+async function estadoOtorgamiento(cl) {
+  const e = await leer(sb.rpc("otorgamiento_estado_cliente", { p_cliente_id: cl }));
+  if (!e || Array.isArray(e) || typeof e !== "object") return null;
+  if (e.parametros) PARAM = { ...PARAM, ...e.parametros };
+  return e;
+}
+function sumarMeses(iso, n) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const ult = new Date(Date.UTC(y, m - 1 + n + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m - 1 + n, Math.min(d, ult))).toISOString().slice(0, 10);
+}
+function situacionCliente(e, hoy) {
+  const s = [];
+  if (!e) return s;
+  if (!e.fecha_nacimiento) s.push({ tipo: "falta", texto: "Falta la fecha de nacimiento en la ficha." });
+  if (!e.datos) s.push({ tipo: "falta", texto: "Faltan los datos para prestar en la ficha (tipo de cliente, vencimiento de la CI y antigüedad)." });
+  if (e.edad !== null && e.edad !== void 0 && e.edad < PARAM.edad_minima) {
+    s.push({ tipo: "falta", texto: `Tiene ${e.edad} años: no se le presta a menores de ${PARAM.edad_minima}.` });
+  }
+  const d = e.datos;
+  if (d) {
+    if (String(d.ci_vencimiento).slice(0, 10) < hoy) s.push({ tipo: "excepcion", regla: "CI_VENCIDA", texto: `La CI venció el ${fecha(d.ci_vencimiento)}.` });
+    const min = d.tipo_cliente === "DEPENDIENTE" ? PARAM.antig_dependiente_meses : PARAM.antig_independiente_meses;
+    if (Number(d.meses_antiguedad) < min) {
+      s.push({ tipo: "excepcion", regla: "ANTIGUEDAD", texto: `Tiene ${d.meses_antiguedad} meses de antigüedad y el mínimo es ${min}.` });
+    }
+    const rev = [d.revisado_identidad, d.revisado_domicilio, d.revisado_actividad].map((x) => String(x).slice(0, 10)).sort()[0];
+    if (rev && rev < sumarMeses(hoy, -PARAM.meses_revision)) {
+      s.push({ tipo: "excepcion", regla: "REVISION_VENCIDA", texto: `Hay datos de la ficha sin revisar desde el ${fecha(rev)}. Lo mejor es revisarlos con el cliente y actualizarlos en la ficha.` });
+    }
+  }
+  if ((Number(e.cedula_repetida) > 0 || Number(e.telefono_repetido) > 0) && !e.repetido_resuelto) {
+    const que = Number(e.cedula_repetida) > 0 ? "La CI está cargada" : "Un teléfono está cargado";
+    s.push({ tipo: "duplicado", texto: `${que} en otro cliente. Para aprobar hay que dejar escrito por qué no es un problema.` });
+  }
+  if (Number(e.prestamos_activos) >= PARAM.max_prestamos) {
+    s.push({ tipo: "freno", texto: `Ya tiene ${e.prestamos_activos} préstamos activos o aprobados; el máximo es ${PARAM.max_prestamos}.` });
+  } else if (Number(e.prestamos_atrasados) > 0) {
+    s.push({ tipo: "freno", texto: "Tiene un préstamo que no está al día: el siguiente se da solo con los anteriores al día." });
+  }
+  return s;
+}
+const COLOR_SITUACION = { falta: "rojo", freno: "rojo", excepcion: "ambar", duplicado: "ambar" };
+function htmlSituacion(e, s) {
+  if (!e) return `<p class="alerta a-ambar">No se pudo leer lo que pide la base para este cliente. Si falta algo, te lo dice al mandar.</p>`;
+  return `${e.primer_prestamo ? `<p class="pista">Es su primer préstamo: hasta ${fmt(PARAM.primer_max)} sin autorización, hasta ${fmt(PARAM.primer_excepcion_max)} con autorización del Administrador, y más como excepción mayor.</p>` : ""}
+    ${s.map((x) => `<p class="alerta a-${COLOR_SITUACION[x.tipo]}">${esc(x.texto)}</p>`).join("")}
+    ${s.some((x) => x.tipo === "falta" || x.regla === "REVISION_VENCIDA") ? `<p><button type="button" class="secundario" data-ir-ficha>Ir a la ficha</button></p>` : ""}`;
+}
+function htmlControles({ entrega = true } = {}) {
+  const motivo = (n) => `<input name="${n}" maxlength="300" autocomplete="off">`;
+  return `<div id="c-aprobar" class="controles">
+    <label><span><input type="checkbox" name="evaluacion"> Evalué hoy al cliente y su capacidad de pago</span></label>
+    <fieldset data-c="visita" hidden><legend>Visita al domicilio (la solicitud no se tomó ahí)</legend>
+      <div class="fila"><label>Fecha <input type="date" name="visita_fecha"></label>
+      <label>Quién fue <input name="visita_resp" maxlength="80"></label></div>
+      <label>Resultado <select name="visita_res"><option value="">Elegir…</option>
+        ${Object.entries(RESULTADOS_VISITA).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("")}</select></label></fieldset>
+    <label data-c="primer" hidden><span data-texto-primer></span> ${motivo("aut_primer")}</label>
+    <label data-c="cuotas" hidden><span data-texto-cuotas></span> ${motivo("aut_cuotas")}</label>
+    ${EXCEPCIONES.map((r) => `<label data-c="exc_${r}" hidden>Excepción por ${esc(REGLAS[r].toLowerCase())} (Administrador o Supervisor). Motivo ${motivo(`exc_${r}`)}</label>`).join("")}
+    <label data-c="duplicado" hidden>Por qué la CI o el teléfono repetido no es un problema ${motivo("resolucion")}</label>
+    ${entrega ? `<label data-c="tope" hidden><span data-texto-tope></span> ${motivo("aut_tope")}</label>` : ""}
+    <p class="pista" data-c="admin" hidden>Las autorizaciones las da solo un Administrador y quedan con su nombre en el préstamo.</p>
+  </div>`;
+}
+function condiciones(e, s, { monto, cuotas, enDomicilio, entrega }) {
+  const primer = Boolean(e?.primer_prestamo) && Number(monto) > PARAM.primer_max;
+  return {
+    visita: enDomicilio === false,
+    primer,
+    mayor: primer && Number(monto) > PARAM.primer_excepcion_max,
+    cuotas: Number(cuotas) > PARAM.max_cuotas,
+    excepciones: s.filter((x) => x.tipo === "excepcion").map((x) => x.regla),
+    duplicado: s.some((x) => x.tipo === "duplicado"),
+    tope: Boolean(entrega) && Boolean(e) && Number(e.capital_activo ?? 0) + Number(monto) > PARAM.tope_cliente
+  };
+}
+function ajustarControles(caja, c) {
+  if (!caja) return;
+  const ver = (k, si) => {
+    const el = caja.querySelector(`[data-c="${k}"]`);
+    if (el) el.hidden = !si;
+  };
+  ver("visita", c.visita);
+  ver("primer", c.primer);
+  ver("cuotas", c.cuotas);
+  for (const r of EXCEPCIONES) ver(`exc_${r}`, c.excepciones.includes(r));
+  ver("duplicado", c.duplicado);
+  ver("tope", c.tope);
+  ver("admin", c.primer || c.cuotas || c.tope);
+  const t = (k, v) => {
+    const el = caja.querySelector(`[data-texto-${k}]`);
+    if (el) el.textContent = v;
+  };
+  t("primer", c.mayor ? `Excepción mayor: primer préstamo de más de ${fmt(PARAM.primer_excepcion_max)}. Motivo de la autorización del Administrador` : `Primer préstamo de más de ${fmt(PARAM.primer_max)}. Motivo de la autorización del Administrador (confianza o recomendado)`);
+  t("cuotas", `Más de ${PARAM.max_cuotas} cuotas. Motivo de la autorización del Administrador`);
+  t("tope", `Pasa el tope de ${fmt(PARAM.tope_cliente)} por cliente. Motivo de la autorización del Administrador`);
+}
+function leerControles(fd, c, { aprobar = true, entrega = false } = {}) {
+  const txt = (k) => String(fd.get(k) ?? "").trim();
+  const motivo = (k, que) => {
+    const m = txt(k);
+    if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo de ${que} (al menos ${MOTIVO_MIN} letras).`);
+    return m;
+  };
+  const out = { aprobar: {}, entregar: {}, filas: [], alertas: [] };
+  if (aprobar) {
+    if (fd.get("evaluacion") !== "on") throw new Error("Falta marcar que evaluaste hoy al cliente y su capacidad de pago.");
+    out.aprobar.evaluacion = true;
+    out.filas.push(["Evaluación del cliente", "Hecha hoy"]);
+    if (c.visita) {
+      const v = { fecha: txt("visita_fecha"), responsable: txt("visita_resp"), resultado: txt("visita_res") };
+      if (!v.fecha || !v.responsable || !v.resultado) throw new Error("La solicitud no se tomó en el domicilio del cliente: falta la visita (fecha, quién fue y resultado).");
+      out.aprobar.visita = v;
+      out.filas.push(["Visita al domicilio", `${fecha(v.fecha)}, ${v.responsable}: ${RESULTADOS_VISITA[v.resultado]}`, v.resultado === "CONFIRMADO" ? void 0 : "rojo"]);
+      if (v.resultado !== "CONFIRMADO") out.alertas.push(["La aprobación necesita una visita confirmada.", "rojo"]);
+    }
+    const aut = [];
+    if (c.primer) {
+      const regla = c.mayor ? "PRIMER_PRESTAMO_MAYOR" : "PRIMER_PRESTAMO";
+      aut.push({ regla, motivo: motivo("aut_primer", c.mayor ? "la excepción mayor" : "la autorización del primer préstamo") });
+      out.filas.push([REGLAS[regla], aut[aut.length - 1].motivo, c.mayor ? "ambar" : void 0]);
+      if (c.mayor) out.alertas.push([`Excepción mayor: el primer préstamo pasa de ${fmt(PARAM.primer_excepcion_max)}. Queda marcada en el informe de auditoría.`, "ambar"]);
+    }
+    if (c.cuotas) {
+      aut.push({ regla: "CUOTAS", motivo: motivo("aut_cuotas", "la autorización de las cuotas") });
+      out.filas.push([REGLAS.CUOTAS, aut[aut.length - 1].motivo]);
+    }
+    if (aut.length) out.aprobar.autorizaciones = aut;
+    const exc = c.excepciones.map((r) => ({ regla: r, motivo: motivo(`exc_${r}`, `la excepción por ${REGLAS[r].toLowerCase()}`) }));
+    if (exc.length) {
+      out.aprobar.excepciones = exc;
+      exc.forEach((x) => out.filas.push([`Excepción: ${REGLAS[x.regla]}`, x.motivo, "ambar"]));
+    }
+    if (c.duplicado) {
+      out.aprobar.resolucion_duplicado = { motivo: motivo("resolucion", "la CI o el teléfono repetido") };
+      out.filas.push(["CI o teléfono repetido", out.aprobar.resolucion_duplicado.motivo]);
+    }
+  }
+  if (entrega && c.tope) {
+    out.entregar.autorizaciones = [{ regla: "TOPE_CLIENTE", motivo: motivo("aut_tope", "la autorización del tope") }];
+    out.filas.push([REGLAS.TOPE_CLIENTE, out.entregar.autorizaciones[0].motivo, "ambar"]);
+  }
+  return out;
+}
+const TIPOS_CONSTANCIA = {
+  VERIFICACION_CI_FOTO: "Verificó en persona que la foto de la CI es del cliente",
+  VERIFICACION_CI_NOMBRE: "Verificó en persona que el nombre de la CI coincide",
+  VISITA_DOMICILIO: "Visita al domicilio",
+  EVALUACION_MANUAL: "Evaluación del cliente",
+  AUTORIZACION: "Autorización",
+  EXCEPCION: "Excepción",
+  RESOLUCION_DUPLICADO: "Resolución de CI o teléfono repetido",
+  CIERRE_SIN_ENTREGA: "Cerrado sin entregar"
+};
+const PASOS_CONSTANCIA = { solicitud: "solicitud", aprobacion: "aprobación", entrega: "entrega" };
+async function cargarConstancias(pr) {
+  const lugar = $("#constancias");
+  let filas;
+  try {
+    filas = await leer(sb.rpc("constancias_prestamo", { p_prestamo_id: pr }));
+  } catch {
+    if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron leer las constancias de este préstamo.</p>`;
+    return;
+  }
+  if (!lugar || !lugar.isConnected) return;
+  if (!Array.isArray(filas) || !filas.length) {
+    lugar.innerHTML = '<p class="pista">Sin constancias.</p>';
+    return;
+  }
+  lugar.innerHTML = `<ul class="historial">${filas.map((c) => {
+    const mayor = c.regla === "PRIMER_PRESTAMO_MAYOR";
+    return `<li><strong>${esc(TIPOS_CONSTANCIA[c.tipo] ?? c.tipo)}${c.regla ? `: ${esc(REGLAS[c.regla] ?? c.regla)}` : ""}</strong>
+      ${mayor ? ` <span class="estado e-vencido">excepción mayor</span>` : ""}
+      ${c.resultado ? ` ${esc(RESULTADOS_VISITA[c.resultado] ?? RAZONES_CIERRE[c.resultado] ?? c.resultado)}` : ""}
+      <span class="pista">${esc(fecha(c.fecha_hecho))} · ${esc(c.responsable ?? "-")} · en la ${esc(PASOS_CONSTANCIA[c.paso] ?? c.paso)}${c.autoautorizado ? " · autorizó quien hizo el paso" : ""}</span>
+      ${c.motivo ? `<span class="pista">Motivo: ${esc(c.motivo)}</span>` : ""}</li>`;
+  }).join("")}</ul>`;
+}
+const entero = (v) => {
+  const n = Number(String(v).replace(/\./g, "").replace(/,/g, "."));
+  if (!Number.isInteger(n)) throw new Error("Ingresa un numero entero, sin decimales.");
+  return n;
+};
+async function copiaDelDia(fecha2, orden_inicial) {
+  const { data: s } = await sb.auth.getSession();
+  const r = await fetch(`${SUPABASE_URL}/functions/v1/copia_diaria`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      apikey: SUPABASE_CLAVE_PUBLICABLE,
+      Authorization: `Bearer ${s.session?.access_token ?? ""}`
+    },
+    body: JSON.stringify({ fecha: fecha2, orden_inicial })
+  });
+  let cuerpo = {};
+  try {
+    cuerpo = await r.json();
+  } catch {
+  }
+  if (!r.ok || !cuerpo.ok) throw new Error(cuerpo.mensaje ?? "No se pudo armar la copia del dia.");
+  return cuerpo.resultado;
+}
+async function leer(consulta) {
+  const { data, error } = await consulta;
+  if (error) throw new Error(`No se pudo leer: ${error.message}`);
+  return data;
+}
+async function nombresClientes() {
+  const filas = await leer(sb.from("vista_clientes").select("cliente_id,nombre,estado").order("nombre"));
+  return new Map(filas.map((f) => [f.cliente_id, f]));
+}
+async function cajas() {
+  const filas = await leer(sb.from("aggregates").select("aggregate_id,estado_json").eq("aggregate_tipo", "instrumento_tesoreria"));
+  return filas.map((f) => ({ id: f.aggregate_id, nombre: f.estado_json?.nombre ?? "Caja" }));
+}
+async function saldoCaja(id) {
+  const filas = await leer(sb.from("asiento_lineas").select("debe,haber").eq("cuenta", "1.1.01").eq("instrumento_id", id));
+  return filas.reduce((s, f) => s + Number(f.debe) - Number(f.haber), 0);
+}
+const ESTADOS = {
+  solicitado: "Solicitado",
+  aprobado: "Aprobado",
+  rechazado: "Rechazado",
+  vigente: "Vigente",
+  vencido: "Vencido",
+  en_negociacion: "En negociación",
+  reestructurado: "Reestructurado",
+  liquidado: "Liquidado",
+  cancelado_anticipado: "Cancelado antes",
+  cerrado: "Cerrado",
+  incobrable: "Incobrable",
+  castigado: "Castigado"
+};
+const COBRABLES = ["vigente", "vencido", "en_negociacion"];
+const est = (e) => `<span class="estado e-${esc(e)}">${esc(ESTADOS[e] ?? e)}</span>`;
+const diaHoy = () => new Intl.DateTimeFormat("es-PY", { timeZone: "America/Asuncion", weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" }).format(/* @__PURE__ */ new Date());
+function listaInicio(filas, clientes, monto) {
+  return `<table><tbody>${filas.map((p) => `<tr class="clic" data-pr="${p.prestamo_id}">
+    <td>${esc(clientes.get(p.cliente_id)?.nombre ?? "-")}</td><td class="n">${fmt(monto(p))}</td></tr>`).join("")}</tbody></table>`;
+}
+async function vistaInicio() {
+  const [prestamos, clientes, lista, vencen] = await Promise.all([
+    leer(sb.from("proyecciones_prestamo").select("prestamo_id,cliente_id,estado,monto_solicitado,monto_aprobado,actualizado_en").order("actualizado_en", { ascending: false })),
+    nombresClientes(),
+    cajas(),
+    leer(sb.rpc("aprobados_por_entregar")).catch(() => [])
+    // v0.13: cuantos dias le quedan a cada aprobacion
+  ]);
+  const diasDe = new Map((Array.isArray(vencen) ? vencen : []).map((v) => [v.prestamo_id, v]));
+  const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
+  const porAprobar = prestamos.filter((p) => p.estado === "solicitado");
+  const porEntregar = prestamos.filter((p) => p.estado === "aprobado");
+  const activos = prestamos.filter((p) => COBRABLES.includes(p.estado)).length;
+  const nClientes = [...clientes.values()].filter((c) => c.estado !== "inactivo").length;
+  contenido.innerHTML = `
+    <h2>Inicio</h2>
+    <p class="pista hoy">${esc(diaHoy())}</p>
+    <p class="botones"><button id="i-prestamo">Nueva solicitud</button>
+      <button id="i-cliente" class="secundario">Nuevo cliente</button>
+      <button id="i-cobros" class="secundario">Cobros de hoy</button>
+      <button id="i-mora" class="secundario">Ajustes de mora</button>
+      <button id="i-cobrado" class="secundario">Lo cobrado</button></p>
+    <section class="inicio-bloque" id="i-aprobar"><h3>Esperan tu aprobación${porAprobar.length ? ` (${porAprobar.length})` : ""}</h3>
+      ${porAprobar.length ? listaInicio(porAprobar, clientes, (p) => p.monto_solicitado) : '<p class="pista">No hay solicitudes esperando.</p>'}</section>
+    <section class="inicio-bloque" id="i-entregar"><h3>Aprobados, falta entregar${porEntregar.length ? ` (${porEntregar.length})` : ""}</h3>
+      ${porEntregar.length ? `<table><tbody>${porEntregar.map((p) => {
+    const v = diasDe.get(p.prestamo_id);
+    const d = v ? Number(v.dias_restantes) : null;
+    return `<tr class="clic" data-pr="${p.prestamo_id}"><td>${esc(clientes.get(p.cliente_id)?.nombre ?? "-")}</td>
+          <td class="n">${fmt(p.monto_aprobado ?? p.monto_solicitado)}</td>
+          <td class="n${d !== null && d <= 5 ? " t-ambar" : ""}">${d === null ? "" : d < 0 ? "vencida" : d === 0 ? "vence hoy" : `quedan ${d} ${d === 1 ? "día" : "días"}`}</td></tr>`;
+  }).join("")}</tbody></table>
+      <p class="pista">Una aprobación vence a los ${PARAM.dias_aprobacion} días si no se entrega.</p>` : '<p class="pista">No hay préstamos esperando la entrega.</p>'}</section>
+    <section class="inicio-bloque" id="i-caja"><h3>Caja</h3>
+      <table><tbody>${lista.map((c, i) => `<tr><td>${esc(c.nombre)}</td><td class="n">${fmt(saldos[i])}</td></tr>`).join("")}</tbody></table></section>
+    <p class="pista version">Versión de la app: ${VERSION_APP}</p>
+    <p class="pista" id="i-cuentas">${activos} ${activos === 1 ? "préstamo activo" : "préstamos activos"} y ${nClientes} ${nClientes === 1 ? "cliente" : "clientes"}.</p>`;
+  $("#i-prestamo").addEventListener("click", () => {
+    marcarMenu("prestamos");
+    vistaSolicitud().catch((err) => aviso(err.message, "error"));
+  });
+  $("#i-cobros").addEventListener("click", () => mostrar("cobros"));
+  $("#i-mora").addEventListener("click", () => {
+    marcarMenu("inicio");
+    vistaAjustesMora().catch((err) => aviso(err.message, "error"));
+  });
+  $("#i-cobrado").addEventListener("click", () => {
+    marcarMenu("inicio");
+    vistaLoCobrado().catch((err) => aviso(err.message, "error"));
+  });
+  $("#i-cliente").addEventListener("click", () => {
+    marcarMenu("clientes");
+    vistaAltaCliente().catch((err) => aviso(err.message, "error"));
+  });
+  avisoPendiente(contenido, vistaInicio);
+  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => {
+    marcarMenu("prestamos");
+    const ir = tr.closest("#i-aprobar") ? vistaAprobarSolicitud(tr.dataset.pr) : vistaPrestamo(tr.dataset.pr);
+    ir.catch((err) => aviso(err.message, "error"));
+  }));
+}
+async function vistaPrestamos() {
+  const [prestamos, clientes] = await Promise.all([
+    leer(sb.from("proyecciones_prestamo").select("prestamo_id,cliente_id,estado,monto_solicitado,monto_aprobado,saldo_capital,actualizado_en").order("actualizado_en", { ascending: false })),
+    nombresClientes()
+  ]);
+  const activos = [...clientes.values()].filter((c) => c.estado !== "inactivo");
+  contenido.innerHTML = `
+    <h2>Préstamos</h2>
+    <p class="botones"><button id="nuevo">Nueva solicitud</button>
+      <button id="por-aprobar" class="secundario">Solicitudes por aprobar${prestamos.some((p) => p.estado === "solicitado") ? ` (${prestamos.filter((p) => p.estado === "solicitado").length})` : ""}</button></p>
+    ${prestamos.length === 0 ? "<p>Todavía no hay préstamos.</p>" : `
+    <table><thead><tr><th>Cliente</th><th>Estado</th><th class="n">Monto</th><th class="n">Saldo capital</th></tr></thead>
+    <tbody>${prestamos.map((p) => `<tr class="clic" data-pr="${p.prestamo_id}">
+      <td>${esc(clientes.get(p.cliente_id)?.nombre ?? "-")}</td><td>${est(p.estado)}</td>
+      <td class="n">${fmt(p.monto_aprobado ?? p.monto_solicitado)}</td><td class="n">${fmt(p.saldo_capital)}</td></tr>`).join("")}
+    </tbody></table>`}`;
+  $("#nuevo").addEventListener("click", () => vistaSolicitud().catch((err) => aviso(err.message, "error")));
+  $("#por-aprobar").addEventListener("click", () => vistaSolicitudesPorAprobar().catch((err) => aviso(err.message, "error")));
+  avisoPendiente(contenido, vistaPrestamos);
+  const estadoDe = new Map(prestamos.map((p) => [p.prestamo_id, p.estado]));
+  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => {
+    const ir = estadoDe.get(tr.dataset.pr) === "solicitado" ? vistaAprobarSolicitud(tr.dataset.pr) : vistaPrestamo(tr.dataset.pr);
+    ir.catch((err) => aviso(err.message, "error"));
+  }));
+}
+const PASOS_HISTORIAL = {
+  credito_solicitado: "Solicitud",
+  credito_aprobado: "Aprobación",
+  credito_rechazado: "Rechazo",
+  credito_desembolsado: "Entrega",
+  pago_manual_aplicado: "Pago",
+  pago_aplicado: "Pago",
+  pago_registrado: "Pago",
+  pago_revertido: "Pago anulado",
+  credito_cancelado_anticipado: "Cancelación antes de tiempo",
+  negociacion_iniciada: "Negociación",
+  credito_declarado_incobrable: "Declarado incobrable",
+  credito_castigado: "Castigo"
+};
+const fechaHora = (ts) => ts ? new Intl.DateTimeFormat("es-PY", {
+  timeZone: "America/Asuncion",
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit"
+}).format(new Date(ts)) : "-";
+function quienHizo(h) {
+  if (h.es_vos) return h.correo ? `Vos (${h.correo})` : "Vos";
+  if (h.correo) return h.correo;
+  return h.rol ? `Otro usuario (${h.rol})` : "Sin dato de usuario";
+}
+async function cargarHistorial(pr) {
+  const lugar = $("#historial");
+  let filas;
+  try {
+    filas = await leer(sb.rpc("historial_prestamo", { p_prestamo_id: pr }));
+  } catch {
+    if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudo leer el historial de este préstamo.</p>`;
+    return;
+  }
+  if (!lugar || !lugar.isConnected) return;
+  if (!filas?.length) {
+    lugar.innerHTML = "<p>Sin movimientos.</p>";
+    return;
+  }
+  lugar.innerHTML = `<ul class="historial">${filas.map((h) => `<li>
+    <strong>${esc(PASOS_HISTORIAL[h.tipo] ?? String(h.tipo).replaceAll("_", " "))}</strong>${h.monto != null ? ` ${fmt(h.monto)}` : ""}
+    <span class="pista">${esc(fechaHora(h.cuando))} · ${esc(quienHizo(h))}</span>
+    ${h.motivo ? `<span class="pista">Motivo: ${esc(h.motivo)}</span>` : ""}</li>`).join("")}</ul>`;
+}
+async function controlesEntrega(pr, cl, monto) {
+  const [lista, e] = await Promise.all([
+    leer(sb.rpc("aprobados_por_entregar")).catch(() => []),
+    estadoOtorgamiento(cl).catch(() => null)
+  ]);
+  const v = (Array.isArray(lista) ? lista : []).find((x) => x.prestamo_id === pr) ?? null;
+  const hoy = hoyNegocio();
+  const evalVencida = !v?.evaluacion_el || String(v.evaluacion_vence_el).slice(0, 10) < hoy;
+  const quedaria = Number(e?.capital_activo ?? 0) + Number(monto ?? 0);
+  const tope = Boolean(e) && quedaria > PARAM.tope_cliente;
+  const d = v ? Number(v.dias_restantes) : null;
+  const html = `${v ? `<div class="datos" id="entrega-plazos"><span>Aprobado el</span><span>${fecha(v.aprobado_el)}</span>
+      <span>La aprobación vence</span><span${d <= 5 ? ' class="t-ambar"' : ""}>${fecha(v.vence_el)} (${d < 0 ? "vencida" : d === 0 ? "vence hoy" : `quedan ${d} ${d === 1 ? "día" : "días"}`})</span>
+      <span>Evaluación del cliente</span><span${evalVencida ? ' class="t-ambar"' : ""}>${v.evaluacion_el ? `${fecha(v.evaluacion_el)}, vale hasta el ${fecha(v.evaluacion_vence_el)}` : "Sin evaluación"}</span></div>` : ""}
+    ${evalVencida ? `<label><span><input type="checkbox" name="evaluacion"> Evalué hoy al cliente de nuevo (la evaluación vale ${PARAM.dias_evaluacion} días)</span></label>` : ""}
+    ${tope ? `<label>Pasa el tope de ${fmt(PARAM.tope_cliente)} por cliente: quedaría con ${fmt(quedaria)}. Motivo de la autorización del Administrador <input name="aut_tope" maxlength="300" autocomplete="off"></label>` : ""}`;
+  const leerEntrega = (fd) => {
+    const extra = {};
+    const filas = [];
+    const alertas = [];
+    if (evalVencida) {
+      if (fd.get("evaluacion") !== "on") throw new Error(`La evaluación del cliente tiene más de ${PARAM.dias_evaluacion} días o no está: marcá que lo evaluaste hoy.`);
+      extra.evaluacion = true;
+      filas.push(["Evaluación del cliente", "Renovada hoy"]);
+    }
+    if (tope) {
+      const m = String(fd.get("aut_tope") ?? "").trim();
+      if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo de la autorización del tope (al menos ${MOTIVO_MIN} letras).`);
+      extra.autorizaciones = [{ regla: "TOPE_CLIENTE", motivo: m }];
+      filas.push([REGLAS.TOPE_CLIENTE, m, "ambar"]);
+      alertas.push([`Pasa el tope de ${fmt(PARAM.tope_cliente)} por cliente (quedaría con ${fmt(quedaria)}): va con la autorización del Administrador.`, "ambar"]);
+    }
+    return { extra, filas, alertas };
+  };
+  return { html, leerEntrega };
+}
+async function vistaPrestamo(pr, opciones = {}) {
+  const [p] = await leer(sb.from("proyecciones_prestamo").select("*").eq("prestamo_id", pr));
+  const [ag] = await leer(sb.from("aggregates").select("estado_json").eq("aggregate_id", pr));
+  const clientes = await nombresClientes();
+  if (!p) {
+    aviso("No se encontró el préstamo.", "error");
+    return vistaPrestamos();
+  }
+  const par = ag?.estado_json?.dinero?.parametros;
+  const din = ag?.estado_json?.dinero?.estado;
+  const listaCajas = ["aprobado", ...COBRABLES].includes(p.estado) ? await cajas() : [];
+  const opcionesCaja = listaCajas.map((c) => `<option value="${c.id}">${esc(c.nombre)}</option>`).join("");
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Préstamos</button></p>
+    <h2>${esc(clientes.get(p.cliente_id)?.nombre ?? "Préstamo")} ${est(p.estado)}</h2>
+    ${p.cliente_id ? `<p><button class="secundario" id="ir-ficha">Ficha del cliente</button></p>` : ""}
+    <div class="datos">
+      <span>Monto solicitado</span><span>${fmt(p.monto_solicitado)}</span>
+      <span>Monto aprobado</span><span>${fmt(p.monto_aprobado)}</span>
+      <span>Saldo de capital</span><span>${fmt(p.saldo_capital)}</span>
+      ${par ? `<span>Cuota</span><span>${fmt(par.cuota_red ?? par.cuota)} (${esc(par.n_cuotas)} cuotas, ${esc(par.frecuencia)})</span>
+      <span>${par.modo === "manual" ? "Tasa mensual resultante" : "Tasa mensual"}</span><span>${pct(par.modo === "manual" ? par.tasa_implicita_mensual : par.tasa_aplicada, 2)}</span>
+      <span>Desembolso</span><span>${fecha(par.fecha_desembolso)}</span>
+      ${par.modo === "manual" ? `<span>Primer pago</span><span>${fecha(par.primer_pago)}</span>` : ""}` : ""}
+      ${din ? `<span>Pagado hasta</span><span>${esc(din.fecha_corte)}</span>` : ""}
+    </div>
+    <div id="acciones"></div>
+    <h3>Historial</h3>
+    <div id="historial"><p class="pista">Leyendo…</p></div>
+    <h3>Constancias</h3>
+    <div id="constancias"><p class="pista">Leyendo…</p></div>`;
+  cargarHistorial(pr);
+  cargarConstancias(pr);
+  $("#volver").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
+  $("#ir-ficha")?.addEventListener("click", () => vistaFicha(p.cliente_id).catch((err) => aviso(err.message, "error")));
+  const acc = $("#acciones");
+  const recargar = () => vistaPrestamo(pr);
+  if (p.estado === "solicitado") {
+    let m = null;
+    try {
+      m = await margenCliente(p.cliente_id, pr);
+    } catch {
+    }
+    const nCuotas = ag?.estado_json?.numero_cuotas;
+    const enDomicilio = ag?.estado_json?.captacion_in_situ;
+    const nombre = clientes.get(p.cliente_id)?.nombre ?? "(sin nombre)";
+    acc.innerHTML = `
+      <div id="b-aprobar"><strong>Aprobar</strong>
+        ${m ? `<div class="datos">
+          <span>Capital en la calle</span><span>${fmt(m.capital)} de ${fmt(PARAM.tope_cliente)}</span>
+          ${m.aprobado ? `<span>Aprobado sin desembolsar</span><span>${fmt(m.aprobado)}</span>` : ""}
+          <span>Préstamos activos</span><span${m.libres <= 0 ? ' class="t-rojo"' : ""}>${fmt(m.activos)} de ${PARAM.max_prestamos}</span>
+          <span>Podés aprobar hasta</span><span class="${m.maximo > 0 && m.libres > 0 ? "t-verde" : "t-rojo"}">${fmt(m.maximo)}</span>
+        </div>
+        ${m.libres <= 0 ? `<p class="alerta a-rojo">Ya tiene ${fmt(m.activos)} préstamos activos o aprobados; el máximo es ${PARAM.max_prestamos}.</p>` : ""}
+        ${m.maximo < Number(p.monto_solicitado) ? `<p class="alerta a-ambar">Lo que pidió supera el máximo por ${fmt(Number(p.monto_solicitado) - m.maximo)}: para entregarlo hace falta la autorización del Administrador.</p>` : ""}` : `<p class="alerta a-ambar">No se pudo leer cuánto tiene el cliente en la calle. Revisá el monto con cuidado.</p>`}
+        <p class="pista">Pidió ${fmt(p.monto_solicitado)} en ${nCuotas ? cuotaN(nCuotas) : "- cuotas"}. Al aprobar elegís cómo se calcula (valor de la cuota o tasa) y ves el resumen antes de confirmar.</p>
+        <div id="notas-sol"></div>
+        ${enDomicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: para aprobar hace falta la visita al domicilio.</p>` : ""}
+        <div><button type="button" id="ir-aprobar">Aprobar</button></div></div>
+      <form id="f-rechazar"><strong>Rechazar</strong>
+        <label>Motivo <input name="motivo" maxlength="300" required></label>
+        <div><button type="submit" class="secundario">Rechazar</button></div></form>`;
+    $("#ir-aprobar").addEventListener("click", () => vistaAprobarSolicitud(pr).catch((err) => aviso(err.message, "error")));
+    leerNotasSolicitud(pr).then((n) => {
+      const l = $("#notas-sol");
+      if (l) l.innerHTML = htmlNotasSolicitud(n);
+    }).catch(() => {
+    });
+    formulario(
+      $("#f-rechazar"),
+      "credito_rechazar",
+      (fd) => ({ prestamo_id: pr, motivo: String(fd.get("motivo")) }),
+      recargar,
+      (d) => revisarAntes({
+        titulo: "¿Rechazar este préstamo?",
+        filas: [
+          ["Cliente", nombre],
+          ["Monto solicitado", fmt(p.monto_solicitado)],
+          ["Motivo", d.motivo]
+        ],
+        alertas: [["El rechazo no se puede deshacer. Para prestarle después hay que cargar un préstamo nuevo.", "rojo"]],
+        confirmar: "Rechazar"
+      })
+    );
+  } else if (p.estado === "aprobado" && (await leer(sb.rpc("modo_prestamo_app", { p_prestamo_id: pr })))[0]?.modo === "manual") {
+    const [md] = await leer(sb.rpc("modo_prestamo_app", { p_prestamo_id: pr }));
+    const n = Number(ag?.estado_json?.numero_cuotas);
+    const hoy = hoyNegocio();
+    const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado);
+    let ultEntrega = { extra: {}, filas: [], alertas: [] };
+    acc.innerHTML = `
+      <form id="f-entrega-manual"><strong>Entregar</strong>
+        ${ce.html}
+        <div class="datos"><span>Cuotas</span><span>${cuotaN(n)} de ${fmt(md.cuota)}, ${esc(FRECUENCIA[md.frecuencia]?.toLowerCase() ?? md.frecuencia)}</span></div>
+        <div class="fila">
+          ${md.frecuencia === "mensual" ? `<label>Día fijo de pago (opcional) <input name="dia" type="number" min="1" max="31" inputmode="numeric"></label>` : ""}
+          <label>Primer pago <input name="primer" type="date" value="${primerPagoSugerido(hoy, md.frecuencia, null)}" required></label>
+        </div>
+        <div class="fila">
+          <label>Sale de <select name="caja" required>${opcionesCaja}</select></label>
+          <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option></select></label>
+        </div>
+        <div id="resumen-entrega"></div>
+        <div><button type="submit">Entregar ${fmt(p.monto_aprobado)}</button></div></form>`;
+    const f = $("#f-entrega-manual");
+    let tocado = false;
+    const sim = async () => {
+      const dia = f.elements.dia?.value ? Number(f.elements.dia.value) : null;
+      const s = await leer(sb.rpc("simular_prestamo_nuevo", {
+        p_modo: "manual",
+        p_monto: Number(p.monto_aprobado),
+        p_cuotas: n,
+        p_frecuencia: md.frecuencia,
+        p_cuota: Number(md.cuota),
+        p_tasa_mensual: null,
+        p_primer_pago: f.elements.primer.value || null,
+        p_dia_fijo: dia
+      }));
+      $("#resumen-entrega").innerHTML = htmlResumen(s, "manual");
+      return s;
+    };
+    f.addEventListener("input", (e) => {
+      if (e.target.name === "primer") tocado = true;
+      if (e.target.name === "dia" && !tocado) f.elements.primer.value = primerPagoSugerido(hoy, md.frecuencia, f.elements.dia.value ? Number(f.elements.dia.value) : null);
+      sim().catch((err) => aviso(err.message, "error"));
+    });
+    sim().catch(() => {
+    });
+    formulario(f, "credito_desembolsar_manual", (fd) => {
+      ultEntrega = ce.leerEntrega(fd);
+      return {
+        prestamo_id: pr,
+        instrumento_id: fd.get("caja"),
+        metodo_entrega: fd.get("metodo"),
+        primer_pago: String(fd.get("primer")),
+        dia_fijo: fd.get("dia") ? entero(fd.get("dia")) : null,
+        ...ultEntrega.extra
+      };
+    }, recargar, async (d) => {
+      const s = await sim();
+      if (!s?.ok) throw new Error(s?.error ?? "Revisá la fecha del primer pago.");
+      const plazo = avisosPlazo(s);
+      return revisarAntes({
+        titulo: "Revisá antes de entregar",
+        alertas: [...ultEntrega.alertas, ...plazo.alertas],
+        filas: [
+          ["Cliente", clientes.get(p.cliente_id)?.nombre ?? "-"],
+          ["Monto a entregar", fmt(s.monto)],
+          ["Cuotas", `${cuotaN(s.cuotas)} de ${fmt(s.cuota)}`],
+          ["Total a pagar", fmt(s.total)],
+          plazo.fila,
+          ["Tasa mensual resultante", pct(s.tasa_mensual), plazo.tasaAlta ? "ambar" : void 0],
+          ["Primer pago", fecha(s.vencimientos[0]), plazo.pronto ? "ambar" : void 0],
+          ["Último pago", fecha(s.vencimientos[s.vencimientos.length - 1])],
+          ["Sale de", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${d.metodo_entrega}`],
+          ...ultEntrega.filas
+        ],
+        confirmar: "Entregar"
+      });
+    });
+  } else if (p.estado === "aprobado") {
+    const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado);
+    const [cond] = await leer(sb.rpc("condiciones_aprobadas", { p_prestamo_id: pr })).catch(() => []);
+    const tasaAprobada = cond ? Number(cond.tasa_mensual) : null;
+    const textoTasa = (t) => String(Math.round(t * 1e6) / 1e4).replace(".", ",");
+    let ultEntrega = { extra: {}, filas: [], alertas: [] };
+    acc.innerHTML = `
+      <form id="f-desembolso"><strong>Desembolsar</strong>
+        ${ce.html}
+        ${cond ? `<p class="pista" id="cond-aprobadas">Aprobado con ${esc(textoTasa(tasaAprobada))} % mensual, ${esc(FRECUENCIA[cond.frecuencia]?.toLowerCase() ?? cond.frecuencia)}. Cambiarlo pide la autorización del Administrador con motivo.</p>` : `<p class="alerta a-ambar" id="cond-aprobadas">La aprobación no guardó la tasa ni la frecuencia (se aprobó con una versión anterior). Para entregar hace falta la autorización del Administrador con motivo.</p>`}
+        <label>Sale de <select name="caja" required>${opcionesCaja}</select></label>
+        <div class="fila">
+          <label>Tasa mensual (%) <input name="tasa" inputmode="decimal" required value="${cond ? esc(textoTasa(tasaAprobada)) : ""}"></label>
+          <label>Frecuencia <select name="frecuencia">${["mensual", "quincenal", "semanal"].map((f) => `<option${cond?.frecuencia === f ? " selected" : ""}>${f}</option>`).join("")}</select></label>
+          <label>Entrega <select name="metodo"><option>efectivo</option><option>transferencia</option></select></label>
+          <label>Comisión de envío <input name="comision" inputmode="numeric" value="0"></label>
+        </div>
+        <label data-cambio${cond ? " hidden" : ""}>Motivo del cambio (autorización del Administrador) <input name="aut_cambio" maxlength="300" autocomplete="off"></label>
+        <div><button type="submit">Desembolsar ${fmt(p.monto_aprobado)}</button></div></form>`;
+    const fDes = $("#f-desembolso");
+    const leerTasa = (fd) => Number(String(fd.get("tasa")).replace(",", ".")) / 100;
+    const hayCambio = (fd) => !cond || Math.round(leerTasa(fd) * 1e6) !== Math.round(tasaAprobada * 1e6) || fd.get("frecuencia") !== cond.frecuencia;
+    fDes.addEventListener("input", () => {
+      fDes.querySelector("[data-cambio]").hidden = !hayCambio(new FormData(fDes));
+    });
+    formulario(fDes, "credito_desembolsar", (fd) => {
+      const leida = leerTasa(fd);
+      if (!Number.isFinite(leida) || leida < 0) throw new Error("Revisa la tasa.");
+      const cambio = hayCambio(fd);
+      const tasa = cambio ? leida : tasaAprobada;
+      ultEntrega = ce.leerEntrega(fd);
+      if (cambio) {
+        const m = String(fd.get("aut_cambio") ?? "").trim();
+        if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo del cambio de tasa o frecuencia (al menos ${MOTIVO_MIN} letras).`);
+        const antes = cond ? `${textoTasa(tasaAprobada)} % ${cond.frecuencia}` : "sin guardar";
+        ultEntrega = {
+          extra: { ...ultEntrega.extra, autorizaciones: [...ultEntrega.extra.autorizaciones ?? [], { regla: "CAMBIO_CONDICIONES", motivo: m }] },
+          filas: [...ultEntrega.filas, ["Aprobado con", antes, "ambar"], [REGLAS.CAMBIO_CONDICIONES, m, "ambar"]],
+          alertas: [...ultEntrega.alertas, [cond ? "La tasa o la frecuencia no son las aprobadas: va con la autorización del Administrador." : "La aprobación no guardó la tasa ni la frecuencia: va con la autorización del Administrador.", "ambar"]]
+        };
+      }
+      return {
+        prestamo_id: pr,
+        instrumento_id: fd.get("caja"),
+        tasa,
+        frecuencia: fd.get("frecuencia"),
+        metodo_entrega: fd.get("metodo"),
+        comision_envio: entero(fd.get("comision") || 0),
+        ...ultEntrega.extra
+      };
+    }, recargar, async (d) => {
+      const n = Number(ag?.estado_json?.numero_cuotas);
+      let s = null;
+      if (Number.isInteger(n) && n >= 1) {
+        s = await leer(sb.rpc("simular_prestamo_nuevo", {
+          p_modo: "frances",
+          p_monto: Number(p.monto_aprobado),
+          p_cuotas: n,
+          p_frecuencia: d.frecuencia,
+          p_cuota: null,
+          p_tasa_mensual: d.tasa,
+          p_primer_pago: null,
+          p_dia_fijo: null
+        }));
+        if (!s?.ok) throw new Error(s?.error ?? "Revisá la tasa y la frecuencia.");
+      }
+      const plazo = s ? avisosPlazo(s) : { fila: null, alertas: [], tasaAlta: d.tasa > TASA_ALTA, pronto: false };
+      const alertas = [...ultEntrega.alertas, ...plazo.alertas];
+      if (!s) {
+        alertas.push(["No se pudo calcular el resumen de las cuotas. Revisá la tasa con cuidado.", "ambar"]);
+        if (plazo.tasaAlta) alertas.push([`La tasa mensual es ${pct(d.tasa)}, más de ${pct(TASA_ALTA, 0)}.`, "ambar"]);
+      }
+      return revisarAntes({
+        titulo: "Revisá antes de entregar",
+        filas: [
+          ["Cliente", clientes.get(p.cliente_id)?.nombre ?? "-"],
+          ["Monto a entregar", fmt(p.monto_aprobado)],
+          ["Tasa mensual", pct(d.tasa), plazo.tasaAlta ? "ambar" : void 0],
+          ...s ? [
+            ["Cuotas", `${cuotaN(s.cuotas)} de ${fmt(s.cuota)}, ${FRECUENCIA[s.frecuencia].toLowerCase()}`],
+            ["Total a pagar", fmt(s.total)],
+            ["Interés", `${fmt(s.interes)} (${pct(s.interes / s.monto)})`],
+            plazo.fila,
+            ["Primer pago", fecha(s.vencimientos[0]), plazo.pronto ? "ambar" : void 0],
+            ["Último pago", fecha(s.vencimientos[s.vencimientos.length - 1])]
+          ] : [["Frecuencia", FRECUENCIA[d.frecuencia] ?? d.frecuencia]],
+          ...d.comision_envio ? [["Comisión de envío", fmt(d.comision_envio)]] : [],
+          ["Sale de", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${d.metodo_entrega}`],
+          ...ultEntrega.filas
+        ],
+        alertas,
+        confirmar: "Entregar"
+      });
+    });
+  } else if (COBRABLES.includes(p.estado)) {
+    const c = await cobroDe(pr);
+    const atraso = c && Number(c.dias_atraso) > 0;
+    const sugerido = c ? aPagarHoy(c) : Number(par?.cuota_red ?? par?.cuota ?? 0);
+    acc.innerHTML = `
+      <form id="f-pago"><strong>Registrar pago de hoy</strong>
+        ${c ? `<div class="datos">
+          ${atraso ? `<span>Días de atraso</span><span class="t-rojo">${c.dias_atraso}</span>
+          <span>Para quedar al día</span><span>${fmt(c.vencido)}</span>
+          <span>Mora de hoy</span><span>${c.en_gracia ? `0 (gracia de ${c.dias_gracia} días)` : fmt(c.mora)}</span>
+          <span>Total para quedar al día</span><span><strong>${fmt(aPagarHoy(c))}</strong></span>` : Number(c.vence_hoy) > 0 ? `<span>Vence hoy</span><span>${fmt(c.vence_hoy)}</span>` : c.proximo_venc ? `<span>Próxima cuota</span><span>${fmt(Number(c.vence_manana) > 0 ? c.vence_manana : c.proximo_monto)}, el ${fecha(Number(c.vence_manana) > 0 ? sumarDias(hoyNegocio(), 1) : c.proximo_venc)}</span>` : ""}
+        </div>
+        ${atraso && c.modo === "frances" && Number(c.mora) > 0 ? `<p class="pista">Con mora, este cobro lo registra un Supervisor o el Administrador. La mora se cobra entera o se exonera una parte con motivo.</p>` : ""}
+        ${atraso && c.modo === "manual" && Number(c.mora) > 0 ? `<p class="pista">El pago cubre primero lo vencido, después la mora y después el resto. Lo que falte de mora queda pendiente.</p>` : ""}` : `<p class="alerta a-ambar">No se pudo leer lo que toca pagar hoy. La base controla igual al registrar.</p>`}
+        <label>Entra a <select name="caja" required>${opcionesCaja}</select></label>
+        <label>Importe que entrega el cliente <input name="importe" inputmode="numeric" value="${sugerido || ""}" required></label>
+        ${c && Number(c.mora) > 0 ? `<details><summary>Exonerar mora (Supervisor hasta la mitad; más, el Administrador)</summary>
+          <label>Monto a exonerar <input name="exonerada" inputmode="numeric" autocomplete="off"></label>
+          <label>Motivo <input name="motivo" maxlength="500" autocomplete="off"></label>
+          <p class="pista">El importe que entrega el cliente baja en lo que se exonera. Queda con tu nombre y el motivo.</p></details>` : ""}
+        ${p.estado === "en_negociacion" ? `<fieldset class="excusa"><legend>Excusa del cliente, si el pago no cancela el préstamo</legend>
+          <label>Excusa <select name="excusa"><option value="">El pago cancela el préstamo (sin excusa)</option>
+            ${Object.entries(EXCUSAS_PARCIAL).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("")}</select></label>
+          <label>Detalle <input name="excusa_detalle" maxlength="300" autocomplete="off" placeholder="Opcional; con «Otra», obligatorio"></label>
+          <p class="pista">Está en negociación: si paga solo una parte, hay que anotar la excusa que dio. Queda en el pago con tu nombre.</p></fieldset>` : ""}
+        <div><button type="submit">Registrar pago</button></div></form>`;
+    const nombre = clientes.get(p.cliente_id)?.nombre ?? "-";
+    formulario($("#f-pago"), "pago_registrar", (fd) => {
+      const exTxt = String(fd.get("exonerada") ?? "").trim();
+      const exonerada = exTxt ? entero(exTxt) : 0;
+      const motivo = String(fd.get("motivo") ?? "").trim();
+      if (exonerada < 0) throw new Error("El monto a exonerar no puede ser negativo.");
+      if (exonerada > 0 && motivo.length < MOTIVO_MIN) throw new Error(`Escribí el motivo de la exoneración (al menos ${MOTIVO_MIN} letras).`);
+      if (!exonerada && motivo) throw new Error("Escribiste un motivo sin monto a exonerar.");
+      const excusa = String(fd.get("excusa") ?? "");
+      const detalle = String(fd.get("excusa_detalle") ?? "").trim();
+      if (excusa && !EXCUSAS_PARCIAL[excusa]) throw new Error("Esa excusa no está en la lista.");
+      if (!excusa && detalle) throw new Error("Escribiste un detalle sin elegir la excusa.");
+      if (excusa === "OTRA" && detalle.length < MOTIVO_MIN) throw new Error(`Con «Otra», escribí cuál fue la excusa (al menos ${MOTIVO_MIN} letras).`);
+      return {
+        prestamo_id: pr,
+        instrumento_id: fd.get("caja"),
+        importe: entero(fd.get("importe")),
+        ...exonerada ? { mora_exonerada: exonerada, motivo_exoneracion: motivo } : {},
+        ...excusa ? { excusa, ...detalle ? { excusa_detalle: detalle } : {} } : {}
+      };
+    }, async (res) => {
+      await recargar();
+      const partes = ["Pago registrado."];
+      if (res?.paso_a_vencido) partes.push("El préstamo pasó a vencido por el atraso.");
+      if (Number(res?.mora_cobrada) > 0) partes.push(`Se cobraron ${fmt(res.mora_cobrada)} de mora.`);
+      if (Number(res?.mora_exonerada) > 0) partes.push(`Se exoneraron ${fmt(res.mora_exonerada)}.`);
+      if (Number(res?.mora_pendiente) > 0) partes.push(`Queda mora pendiente: ${fmt(res.mora_pendiente)}.`);
+      if (res?.cerro) partes.push("El préstamo quedó pagado.");
+      else if (res?.volvio_a_vigente) partes.push("Quedó al día y volvió a vigente.");
+      else if (res?.estado === "vencido") partes.push("Sigue vencido: todavía no está al día.");
+      aviso(partes.join(" "), res?.estado === "vencido" || Number(res?.mora_pendiente) > 0 ? "atencion" : "ok");
+    }, async (d) => {
+      const filas = [
+        ["Cliente", nombre],
+        ["Importe", fmt(d.importe)],
+        ["Entra a", listaCajas.find((x) => x.id === d.instrumento_id)?.nombre ?? "Caja"]
+      ];
+      const alertas = [];
+      if (c && atraso) filas.push(["Mora de hoy", c.en_gracia ? "0 (en gracia)" : fmt(c.mora)]);
+      if (d.mora_exonerada) {
+        filas.push(["Mora exonerada", fmt(d.mora_exonerada), "ambar"], ["Motivo", d.motivo_exoneracion]);
+      }
+      if (d.excusa) {
+        filas.push(["Pago parcial, excusa", EXCUSAS_PARCIAL[d.excusa], "ambar"]);
+        if (d.excusa_detalle) filas.push(["Detalle", d.excusa_detalle]);
+        alertas.push(["Si este pago cancela el préstamo, la base lo frena: en ese caso va sin excusa.", "ambar"]);
+      }
+      if (c && atraso && d.importe + (d.mora_exonerada ?? 0) < aPagarHoy(c)) {
+        alertas.push([`No alcanza para quedar al día (${fmt(aPagarHoy(c))}): el préstamo sigue atrasado.`, "ambar"]);
+      }
+      return revisarAntes({ titulo: "Revisá el pago", filas, alertas, confirmar: "Registrar pago" });
+    });
+    $("#f-pago").insertAdjacentHTML("afterend", `<h3>Gestiones de cobro</h3><div id="gestiones"><p class="pista">Leyendo…</p></div>`);
+    cargarGestiones(pr);
+    if (opciones?.cobrar) $("#f-pago").scrollIntoView({ block: "start" });
+  }
+  if (p.estado === "aprobado") agregarCierreSinEntrega(acc, p, clientes.get(p.cliente_id)?.nombre ?? "(sin nombre)", recargar);
+}
+function agregarCierreSinEntrega(acc, p, nombre, recargar) {
+  acc.insertAdjacentHTML("beforeend", `
+    <form id="f-cierre"><strong>Cerrar sin entregar</strong>
+      <p class="pista">Si al final no se entrega. Solo lo puede hacer el Administrador, con el motivo escrito. No se puede deshacer.</p>
+      <label>Por qué no se entrega <select name="razon" required><option value="">Elegí…</option>
+        ${Object.entries(RAZONES_CIERRE).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("")}</select></label>
+      <label>Motivo <input name="motivo" maxlength="300" required></label>
+      <div><button type="submit" class="secundario">Cerrar sin entregar</button></div></form>`);
+  formulario($("#f-cierre"), "credito_rechazar", (fd) => {
+    const razon = String(fd.get("razon") ?? "");
+    if (!RAZONES_CIERRE[razon]) throw new Error("Elegí por qué no se entrega.");
+    const motivo = String(fd.get("motivo") ?? "").trim();
+    if (motivo.length < MOTIVO_MIN) throw new Error(`Escribí el motivo (${MOTIVO_MIN} letras como mínimo).`);
+    return { prestamo_id: p.prestamo_id, razon, motivo };
+  }, recargar, (d) => revisarAntes({
+    titulo: "¿Cerrar este préstamo sin entregarlo?",
+    filas: [
+      ["Cliente", nombre],
+      ["Monto aprobado", fmt(p.monto_aprobado)],
+      ["Por qué", RAZONES_CIERRE[d.razon]],
+      ["Motivo", d.motivo]
+    ],
+    alertas: [["No sale plata y el préstamo queda cerrado. No se puede deshacer: para prestarle después hay que cargar un préstamo nuevo.", "rojo"]],
+    confirmar: "Cerrar sin entregar"
+  }));
+}
+const TRAMOS = { "1_90": "1 a 90 días", "91_180": "91 a 180 días", mas_180: "más de 180 días" };
+const PROMESA = { PENDIENTE: ["Promesa pendiente", "ambar"], CUMPLIDA: ["Promesa cumplida", "verde"], INCUMPLIDA: ["Promesa incumplida", "rojo"] };
+const GESTION = { WHATSAPP: "WhatsApp", LLAMADA: "Llamada", PROMESA: "Promesa de pago", NOTA: "Nota" };
+const PLANTILLA = { RECORDATORIO: "recordatorio", VENCE_HOY: "vence hoy", ATRASO: "atraso" };
+const aPagarHoy = (c) => Number(c.dias_atraso) > 0 ? Number(c.vencido) + Number(c.mora) : Number(c.vence_hoy) > 0 ? Number(c.vence_hoy) : Number(c.vence_manana) > 0 ? Number(c.vence_manana) : Number(c.proximo_monto ?? c.cuota ?? 0);
+function mensajeCobro(c, hoy) {
+  const n = c.primer_nombre || "";
+  if (Number(c.dias_atraso) > 0) {
+    return { plantilla: "ATRASO", texto: `Hola ${n}, tu cuota de FinPrest está atrasada ${c.dias_atraso} ${Number(c.dias_atraso) === 1 ? "día" : "días"}.
+- ${fmt(aPagarHoy(c))} Gs.
+- para ponerte al día hoy ${fecha(hoy)}` };
+  }
+  if (Number(c.vence_hoy) > 0) return { plantilla: "VENCE_HOY", texto: `Hola ${n}, hoy vence tu cuota de FinPrest.
+- ${fmt(c.vence_hoy)} Gs.
+- hasta hoy ${fecha(hoy)}` };
+  const f = Number(c.vence_manana) > 0 ? sumarDias(hoy, 1) : c.proximo_venc;
+  const m = Number(c.vence_manana) > 0 ? c.vence_manana : c.proximo_monto;
+  return { plantilla: "RECORDATORIO", texto: `Hola ${n}, te recuerdo tu próxima cuota de FinPrest.
+- ${fmt(m)} Gs.
+- hasta el ${fecha(f)}` };
+}
+function htmlCobro(c, hoy) {
+  const wa = linkWhatsApp(c.whatsapp || c.telefono);
+  const msg = mensajeCobro(c, hoy);
+  const atraso = Number(c.dias_atraso) > 0;
+  const prom = c.promesa_estado ? PROMESA[c.promesa_estado] : null;
+  const mora = !atraso ? "" : c.en_gracia ? `<span class="pista">Sin mora todavía: la gracia es de ${c.dias_gracia} días. Desde el día ${Number(c.dias_gracia) + 1} de atraso la mora se cuenta desde el vencimiento.</span>` : Number(c.mora) > 0 ? `<span class="t-rojo">Mora de hoy: ${fmt(c.mora)}</span>` : "";
+  return `<li class="cobro" data-pr="${c.prestamo_id}">
+    <strong class="clic" data-ir="${c.prestamo_id}">${esc(c.nombre ?? "-")}</strong> ${est(c.estado)}
+    ${atraso ? ` <span class="estado e-vencido">${c.dias_atraso} ${Number(c.dias_atraso) === 1 ? "día" : "días"} de atraso</span>` : ""}
+    <div class="datos">
+      ${atraso ? `<span>Para quedar al día</span><span>${fmt(c.vencido)}</span>` : ""}
+      ${Number(c.vence_hoy) > 0 ? `<span>Vence hoy</span><span>${fmt(c.vence_hoy)}</span>` : ""}
+      ${Number(c.vence_manana) > 0 ? `<span>Vence mañana</span><span>${fmt(c.vence_manana)}</span>` : ""}
+      ${!atraso && !Number(c.vence_hoy) && !Number(c.vence_manana) && c.proximo_venc ? `<span>Próxima cuota</span><span>${fmt(c.proximo_monto)}, el ${fecha(c.proximo_venc)}</span>` : ""}
+      ${atraso ? `<span>A cobrar hoy</span><span><strong>${fmt(aPagarHoy(c))}</strong></span>` : ""}
+    </div>
+    ${mora}
+    ${prom ? `<p class="alerta a-${prom[1]}">${prom[0]}: ${fmt(c.promesa_monto)} para el ${fecha(c.promesa_fecha)}</p>` : ""}
+    ${c.ultima_gestion ? `<span class="pista">Última gestión: ${esc(GESTION[c.ultima_gestion] ?? c.ultima_gestion)}, ${esc(fechaHora(c.ultima_gestion_en))}</span>` : ""}
+    <p class="botones">
+      ${wa ? `<a class="boton" data-g="WHATSAPP" data-plantilla="${msg.plantilla}" href="${esc(`${wa}?text=${encodeURIComponent(msg.texto)}`)}" target="_blank" rel="noopener">WhatsApp</a>` : ""}
+      ${c.telefono ? `<a class="boton" data-g="LLAMADA" href="tel:${esc(c.telefono)}">Llamar</a>` : ""}
+      <button type="button" class="secundario" data-ver>Ver préstamo</button>
+      <button type="button" data-cobrar="${c.prestamo_id}">Cobrar</button>
+      <button type="button" class="secundario" data-promesa="${c.prestamo_id}">Promesa</button>
+    </p>
+    <form class="f-promesa" hidden><strong>Promesa de pago</strong>
+      <p class="pista">Solo se anota: la mora corre igual. Se marca cumplida si paga ese monto hasta esa fecha.</p>
+      <div class="fila"><label>Fecha <input type="date" name="fecha" min="${hoy}" max="${sumarDias(hoy, 365)}" required></label>
+      <label>Monto <input name="monto" inputmode="numeric" value="${aPagarHoy(c) || ""}" required></label></div>
+      <label>Nota <input name="nota" maxlength="500" autocomplete="off"></label>
+      <div class="botones"><button type="submit">Anotar promesa</button><button type="button" class="secundario" data-cerrar>Cancelar</button></div></form>
+  </li>`;
+}
+const PENDIENTES = "finprest_gestiones_pendientes";
+function leerPendientes() {
+  try {
+    return JSON.parse(localStorage.getItem(PENDIENTES) ?? "[]");
+  } catch {
+    return [];
+  }
+}
+function guardarPendientes(l) {
+  localStorage.setItem(PENDIENTES, JSON.stringify(l));
+}
+function anotarGestion(pr, tipo, plantilla) {
+  const p = { cmd: crypto.randomUUID(), dia: hoyNegocio(), datos: { prestamo_id: pr, tipo, ...plantilla ? { plantilla } : {} } };
+  guardarPendientes([...leerPendientes(), p]);
+  comando("gestion_guardar", p.cmd, p.datos, { keepalive: true }).then(() => guardarPendientes(leerPendientes().filter((x) => x.cmd !== p.cmd))).catch((err) => aviso(`Se abrió ${GESTION[tipo]}, pero todavía no se anotó (${err.message}). Se intenta de nuevo al volver a Cobros.`, "error"));
+}
+async function reintentarPendientes() {
+  const hoy = hoyNegocio();
+  let viejas = 0, quedan = 0;
+  for (const p of leerPendientes()) {
+    if (p.dia !== hoy) {
+      viejas++;
+      guardarPendientes(leerPendientes().filter((x) => x.cmd !== p.cmd));
+      continue;
+    }
+    try {
+      await comando("gestion_guardar", p.cmd, p.datos);
+      guardarPendientes(leerPendientes().filter((x) => x.cmd !== p.cmd));
+    } catch {
+      quedan++;
+    }
+  }
+  const t = [];
+  if (quedan) t.push(`${quedan} gestión(es) de hoy todavía no se anotaron; se intenta de nuevo al volver.`);
+  if (viejas) t.push(`${viejas} gestión(es) de días anteriores no se pudieron anotar y se descartaron.`);
+  return t.join(" ");
+}
+async function vistaCobros() {
+  contenido.innerHTML = `<h2>Cobros de hoy</h2><p class="pista">Leyendo…</p>`;
+  let preparar = null;
+  try {
+    await comando("cobros_preparar", crypto.randomUUID(), {});
+  } catch (err) {
+    preparar = err.message;
+  }
+  const pendientes = await reintentarPendientes();
+  const filas = await leer(sb.rpc("cobros_de_hoy"));
+  const proximas = await leer(sb.rpc("proximas_cuotas")).catch(() => []);
+  const porPr = new Map(proximas.map((p) => [p.prestamo_id, p]));
+  for (const c of filas) {
+    const p = porPr.get(c.prestamo_id);
+    if (!c.proximo_venc && p && Number(c.dias_atraso) <= 0 && !Number(c.vence_hoy) && !Number(c.vence_manana)) {
+      c.proximo_venc = p.proximo_venc;
+      c.proximo_monto = p.proximo_monto;
+    }
+  }
+  const hoy = hoyNegocio();
+  const atrasados = filas.filter((c) => Number(c.dias_atraso) > 0);
+  const hoyV = filas.filter((c) => Number(c.dias_atraso) <= 0 && Number(c.vence_hoy) > 0);
+  const manana = filas.filter((c) => Number(c.dias_atraso) <= 0 && !Number(c.vence_hoy) && Number(c.vence_manana) > 0);
+  const semana = filas.filter((c) => Number(c.dias_atraso) <= 0 && !Number(c.vence_hoy) && !Number(c.vence_manana) && c.proximo_venc && String(c.proximo_venc).slice(0, 10) <= sumarDias(hoy, 7));
+  const enLista = /* @__PURE__ */ new Set([...atrasados, ...hoyV, ...manana, ...semana]);
+  const alDia = filas.filter((c) => !enLista.has(c)).sort((x, y) => String(x.proximo_venc ?? "9999").localeCompare(String(y.proximo_venc ?? "9999")));
+  const promesas = filas.filter((c) => c.promesa_estado === "PENDIENTE" && String(c.promesa_fecha).slice(0, 10) === hoy);
+  const total = (l) => l.reduce((s, c) => s + aPagarHoy(c), 0);
+  const bloque = (id, titulo, l, vacio) => `<section class="inicio-bloque" id="${id}"><h3>${titulo}${l.length ? ` (${l.length}, ${fmt(total(l))})` : ""}</h3>
+    ${l.length ? `<ul class="cobros">${l.map((c) => htmlCobro(c, hoy)).join("")}</ul>` : `<p class="pista">${vacio}</p>`}</section>`;
+  const porTramo = Object.keys(TRAMOS).map((t) => [t, atrasados.filter((c) => c.tramo === t)]).filter(([, l]) => l.length);
+  contenido.innerHTML = `
+    <h2>Cobros de hoy</h2>
+    <p class="pista hoy">${esc(diaHoy())}</p>
+    ${preparar ? `<p class="alerta a-ambar">No se pudo revisar qué préstamos pasan a vencido: ${esc(preparar)} La lista se ve igual.</p>` : ""}
+    ${pendientes ? `<p class="alerta a-ambar">${esc(pendientes)}</p>` : ""}
+    ${promesas.length ? `<p class="alerta a-ambar">Hoy vencen ${promesas.length} ${promesas.length === 1 ? "promesa" : "promesas"} de pago: ${esc(promesas.map((c) => c.nombre).join(", "))}.</p>` : ""}
+    ${porTramo.length ? porTramo.map(([t, l]) => bloque(`c-${t}`, `Atrasados ${TRAMOS[t]}`, l, "")).join("") : bloque("c-atrasados", "Atrasados", [], "Nadie atrasado.")}
+    ${bloque("c-hoy", "Vencen hoy", hoyV, "Nada vence hoy.")}
+    ${bloque("c-manana", "Vencen mañana", manana, "Nada vence mañana.")}
+    ${bloque("c-semana", "Próximos 7 días", semana, "Nada vence en los próximos 7 días.")}
+    ${alDia.length ? `<section class="inicio-bloque" id="c-aldia"><h3>Al día (${alDia.length})</h3>
+      <p class="pista">Sin nada que cobrar en los próximos 7 días. Tocá el nombre para ver el préstamo.</p>
+      <ul class="cobros">${alDia.map((c) => htmlCobro(c, hoy)).join("")}</ul></section>` : ""}`;
+  contenido.querySelectorAll("li.cobro").forEach((li) => {
+    const pr = li.dataset.pr;
+    li.querySelectorAll("a[data-g]").forEach((a) => a.addEventListener("click", () => anotarGestion(pr, a.dataset.g, a.dataset.plantilla)));
+    li.querySelectorAll("[data-ir], [data-ver]").forEach((b) => b.addEventListener("click", () => {
+      marcarMenu("prestamos");
+      vistaPrestamo(pr).catch((err) => aviso(err.message, "error"));
+    }));
+    li.querySelector("[data-cobrar]").addEventListener("click", () => {
+      marcarMenu("prestamos");
+      vistaPrestamo(pr, { cobrar: true }).catch((err) => aviso(err.message, "error"));
+    });
+    const f = li.querySelector("form.f-promesa");
+    li.querySelector("[data-promesa]").addEventListener("click", () => {
+      f.hidden = false;
+      f.querySelector("input[name=fecha]").focus();
+    });
+    f.querySelector("[data-cerrar]").addEventListener("click", () => {
+      f.hidden = true;
+    });
+    formulario(f, "gestion_guardar", (fd) => {
+      const nota = String(fd.get("nota") ?? "").trim();
+      return { prestamo_id: pr, tipo: "PROMESA", fecha_prometida: String(fd.get("fecha")), monto: entero(fd.get("monto")), ...nota ? { nota } : {} };
+    }, async () => {
+      await vistaCobros();
+      aviso("Promesa anotada.");
+    });
+  });
+}
+async function cobroDe(pr) {
+  try {
+    return (await leer(sb.rpc("cobros_de_hoy"))).find((c) => c.prestamo_id === pr) ?? null;
+  } catch {
+    return null;
+  }
+}
+async function cargarGestiones(pr) {
+  const lugar = $("#gestiones");
+  let filas;
+  try {
+    filas = await leer(sb.rpc("gestiones_prestamo", { p_prestamo_id: pr }));
+  } catch {
+    if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron leer las gestiones de cobro.</p>`;
+    return;
+  }
+  if (!lugar || !lugar.isConnected) return;
+  if (!filas?.length) {
+    lugar.innerHTML = '<p class="pista">Sin gestiones.</p>';
+    return;
+  }
+  lugar.innerHTML = `<ul class="historial">${filas.map((g) => `<li><strong>${esc(GESTION[g.tipo] ?? g.tipo)}${g.plantilla ? ` (${esc(PLANTILLA[g.plantilla] ?? g.plantilla)})` : ""}</strong>
+    ${g.tipo === "PROMESA" ? ` ${fmt(g.monto_prometido)} para el ${esc(fecha(g.fecha_prometida))} <span class="estado ${g.promesa_estado === "CUMPLIDA" ? "e-vigente" : g.promesa_estado === "INCUMPLIDA" ? "e-vencido" : ""}">${esc((PROMESA[g.promesa_estado] ?? [g.promesa_estado])[0])}</span>` : ""}
+    <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
+    ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
+}
+export const VERSION_APP = "0.25";
+const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
+const FRECUENCIA = { mensual: "Mensual", quincenal: "Quincenal", semanal: "Semanal" };
+const DIAS_PERIODO = { mensual: 30, quincenal: 15, semanal: 7 };
+const VENTANA_PRIMER_PAGO = { mensual: 40, quincenal: 20, semanal: 10 };
+const hoyNegocio = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Asuncion" }).format(/* @__PURE__ */ new Date());
+const isoUtc = (d) => d.toISOString().slice(0, 10);
+const sumarDias = (iso, n) => isoUtc(new Date(Date.parse(`${iso}T00:00:00Z`) + n * 864e5));
+const diasEntre = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 864e5);
+const pct = (x, dec = 1) => `${(Number(x) * 100).toLocaleString("es-PY", { maximumFractionDigits: dec })}%`;
+const cuotaN = (n) => `${n} ${Number(n) === 1 ? "cuota" : "cuotas"}`;
+function primerPagoSugerido(hoy, frecuencia, dia) {
+  if (frecuencia !== "mensual") return sumarDias(hoy, DIAS_PERIODO[frecuencia] ?? 30);
+  const [y, m, d] = hoy.split("-").map(Number);
+  const objetivo = dia || d;
+  for (let k = 0; k <= 2; k++) {
+    const ultimo = new Date(Date.UTC(y, m - 1 + k + 1, 0)).getUTCDate();
+    const c = isoUtc(new Date(Date.UTC(y, m - 1 + k, Math.min(objetivo, ultimo))));
+    const dist = diasEntre(hoy, c);
+    if (dist >= 15 && dist <= VENTANA_PRIMER_PAGO.mensual) return c;
+  }
+  return sumarDias(hoy, 30);
+}
+function leerPendiente() {
+  try {
+    return JSON.parse(localStorage.getItem(PENDIENTE) ?? "null");
+  } catch {
+    return null;
+  }
+}
+const guardarPendiente = (p) => localStorage.setItem(PENDIENTE, JSON.stringify(p));
+const borrarPendiente = () => localStorage.removeItem(PENDIENTE);
+function avisoPendiente(lugar, alTerminar) {
+  const p = leerPendiente();
+  if (!p) return;
+  const caja = document.createElement("div");
+  caja.className = "alerta a-ambar pendiente";
+  caja.innerHTML = `<p>Quedó a medio cargar el préstamo de ${esc(p.nombre)} por ${fmt(p.monto)}. Tocá Reintentar para terminarlo: no se repite nada de lo que ya se hizo.</p>
+    <p class="botones"><button type="button" data-p="si">Reintentar</button>
+    <button type="button" class="secundario" data-p="ver">Abrir el préstamo</button>
+    <button type="button" class="secundario" data-p="no">Descartar</button></p>`;
+  caja.addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-p]");
+    if (!b) return;
+    if (b.dataset.p === "no") {
+      borrarPendiente();
+      aviso("Descartado en este teléfono. Si el préstamo quedó solicitado o aprobado, lo ves en la lista y podés rechazarlo ahí.", "atencion");
+      return alTerminar();
+    }
+    if (b.dataset.p === "ver") return vistaPrestamo(p.prestamo_id).catch((err) => aviso(err.message, "error"));
+    b.disabled = true;
+    await ejecutarPendiente(p);
+    b.disabled = false;
+  });
+  lugar.prepend(caja);
+}
+async function ejecutarPendiente(p) {
+  const [fila] = await leer(sb.from("proyecciones_prestamo").select("estado").eq("prestamo_id", p.prestamo_id));
+  const estado = fila?.estado ?? null;
+  if (estado && !["solicitado", "aprobado"].includes(estado)) {
+    borrarPendiente();
+    if (["vigente", "vencido", "en_negociacion"].includes(estado)) {
+      aviso("Este préstamo ya estaba entregado.");
+    } else {
+      aviso(`El préstamo quedó ${ESTADOS[estado] ?? estado}; no se sigue.`, "atencion");
+    }
+    await vistaPrestamo(p.prestamo_id);
+    return false;
+  }
+  const pasos = [
+    ["solicitar", "Registrando la solicitud", "credito_solicitar", p.solicitar],
+    ["aprobar", "Aprobando", "credito_aprobar", p.aprobar],
+    ["entregar", "Registrando la entrega", p.modo === "manual" ? "credito_desembolsar_manual" : "credito_desembolsar", p.entregar]
+  ];
+  const hasta = p.hasta ?? 3;
+  const desde = estado === "aprobado" ? 2 : estado === "solicitado" ? 1 : 0;
+  if (desde === 0 && typeof p.solicitar?.captacion_in_situ !== "boolean") {
+    aviso("Este préstamo a medio cargar se guardó con una versión anterior de la app y no dice si la solicitud se tomó en el domicilio del cliente. No se registró nada. Tocá Descartar y cargalo de nuevo.", "error");
+    return false;
+  }
+  if (desde <= 1 && hasta >= 2 && p.modo !== "manual" && p.aprobar && p.aprobar.tasa === void 0 && p.entregar?.tasa !== void 0) {
+    p.aprobar = { ...p.aprobar, tasa: p.entregar.tasa, frecuencia: p.entregar.frecuencia };
+    pasos[1][3] = p.aprobar;
+    guardarPendiente(p);
+  }
+  for (let i = desde; i < hasta; i++) {
+    const [clave, texto, op, datos] = pasos[i];
+    aviso(hasta > 1 ? `Paso ${i + 1} de ${hasta}: ${texto}…` : `${texto}…`, "atencion");
+    try {
+      await comando(op, p.cmd[clave], datos);
+    } catch (err) {
+      const quedo = i === 0 ? "No se registró nada todavía." : i === 1 ? "Quedó solicitado, sin aprobar." : "Quedó aprobado, sin entregar: la plata no salió de la caja.";
+      aviso(`No se pudo completar ${hasta > 1 ? `el paso ${i + 1} de ${hasta}` : "la solicitud"}. ${quedo} ${err.message}`, "error");
+      return false;
+    }
+  }
+  borrarPendiente();
+  await vistaPrestamo(p.prestamo_id);
+  aviso(hasta === 1 ? `Solicitud guardada: ${p.nombre} pide ${fmt(p.monto)}. La aprobás o rechazás desde el préstamo.` : hasta === 2 ? `Listo: préstamo de ${fmt(p.monto)} aprobado para ${p.nombre}. Falta la entrega.` : `Listo: préstamo de ${fmt(p.monto)} entregado a ${p.nombre}.`);
+  return true;
+}
+const TASA_ALTA = 0.3;
+const DIAS_PRONTO = 20;
+function avisosPlazo(s) {
+  const venc = s.vencimientos ?? [];
+  const alDia = s.fecha_desembolso ?? hoyNegocio();
+  const diasTotal = venc.length ? diasEntre(alDia, venc[venc.length - 1]) : 0;
+  const diasPrimero = venc.length ? diasEntre(alDia, venc[0]) : 0;
+  const interes = Number(s.monto) > 0 ? Number(s.interes) / Number(s.monto) : 0;
+  const tasaAlta = Number(s.tasa_mensual) > TASA_ALTA;
+  const pronto = s.frecuencia === "mensual" && venc.length > 0 && diasPrimero < DIAS_PRONTO;
+  const enPlazo = `${pct(interes)} en ${fmt(diasTotal)} ${diasTotal === 1 ? "día" : "días"}`;
+  const alertas = [];
+  if (tasaAlta) {
+    alertas.push([`La tasa mensual sale ${pct(s.tasa_mensual)}, más de ${pct(TASA_ALTA, 0)}: el interés es ${enPlazo}.`, "ambar"]);
+  }
+  if (pronto) {
+    alertas.push([`El primer pago cae a ${fmt(diasPrimero)} ${diasPrimero === 1 ? "día" : "días"} de la entrega, en un préstamo mensual.`, "ambar"]);
+  }
+  return { fila: [venc.length > 1 ? "Interés hasta el último pago" : "Interés del plazo", enPlazo], alertas, tasaAlta, pronto };
+}
+function htmlResumen(s, modo) {
+  if (!s) return `<p class="pista">Completá monto, cuotas y ${modo === "manual" ? "valor de la cuota" : "tasa"} para ver el resumen.</p>`;
+  if (!s.ok) return `<p class="alerta a-rojo">${esc(s.error)}</p>`;
+  const venc = s.vencimientos ?? [];
+  const plazo = avisosPlazo(s);
+  const mora = s.mora?.cobrar ? `Se cobra la de la cartera${s.mora.dias_gracia ? `, con ${s.mora.dias_gracia} días de gracia` : ", desde el día siguiente al vencimiento"}` : "La cartera no cobra mora";
+  return `<div class="datos">
+    <span>Monto a prestar</span><span>${fmt(s.monto)}</span>
+    <span>Interés</span><span>${fmt(s.interes)} (${pct(s.interes / s.monto)})</span>
+    <span>${esc(plazo.fila[0])}</span><span>${esc(plazo.fila[1])}</span>
+    <span>Total a pagar</span><span>${fmt(s.total)}</span>
+    <span>Cuotas</span><span>${cuotaN(s.cuotas)} de ${fmt(s.cuota)}, ${esc(FRECUENCIA[s.frecuencia]?.toLowerCase() ?? s.frecuencia)}</span>
+    <span>${modo === "manual" ? "Tasa mensual resultante" : "Tasa mensual"}</span><span${plazo.tasaAlta ? ' class="t-ambar"' : ""}>${pct(s.tasa_mensual)}</span>
+    <span>Seguro (10% del interés)</span><span>${fmt(s.seguro)}</span>
+    <span>Primer pago</span><span${plazo.pronto ? ' class="t-ambar"' : ""}>${fecha(venc[0])}</span>
+    <span>Último pago</span><span>${fecha(venc[venc.length - 1])}</span>
+    <span>Mora por atraso</span><span>${esc(mora)}</span>
+  </div>${plazo.alertas.map(([t, c]) => `<p class="alerta a-${c}">${esc(t)}</p>`).join("")}`;
+}
+const FRECUENCIAS_DICHAS = { SEMANAL: "Una vez por semana", QUINCENAL: "Cada quince días", MENSUAL: "Una vez al mes", OTRA: "Otra (escribila en la nota)" };
+const RESULTADO_CONDICION = {
+  APTO: ["Apto para un crédito nuevo", "verde"],
+  APTO_CON_CONDICIONES: ["Apto con condiciones", "ambar"],
+  NO_APTO: ["No apto hoy", "rojo"],
+  NO_SE_PUEDE_SOLICITAR: ["Todavía no se puede cargar la solicitud", "rojo"],
+  ERROR_AL_CALCULAR: ["No se pudo calcular la condición", "ambar"]
+};
+const ORDINAL = ["", "primer", "segundo", "tercer", "cuarto", "quinto", "sexto", "séptimo", "octavo", "noveno", "décimo"];
+const numeroPrestamo = (n) => ORDINAL[n] ? `Sería su ${ORDINAL[n]} préstamo` : `Sería su préstamo número ${n}`;
+async function leerCondicion(cl, monto = null, excluir = null) {
+  const c = await leer(sb.rpc("condicion_solicitud", { p_cliente_id: cl, p_monto: monto || null, p_prestamo_id: excluir }));
+  return c && typeof c === "object" && !Array.isArray(c) ? c : null;
+}
+async function leerNotasSolicitud(pr) {
+  const [n] = await leer(sb.rpc("notas_solicitud", { p_prestamo_id: pr }));
+  return n ?? null;
+}
+function htmlCondicion(c) {
+  if (!c) return `<p class="alerta a-ambar">No se pudo leer la condición del cliente. Si falta algo, la base lo dice al guardar.</p>`;
+  const [titulo, color] = RESULTADO_CONDICION[c.resultado] ?? [c.resultado, "ambar"];
+  const lista = (xs, col) => (xs ?? []).map((x) => `<p class="alerta a-${col}">${esc(x.texto)}</p>`).join("");
+  const sePuede = !["NO_APTO", "NO_SE_PUEDE_SOLICITAR"].includes(c.resultado);
+  return `<p class="alerta a-${color}"><strong>${esc(titulo)}</strong></p>
+    <div class="datos">
+      <span>${esc(numeroPrestamo(Number(c.numero_prestamo)))}</span><span></span>
+      <span>Puede recibir sin autorización</span><span class="${sePuede && Number(c.maximo_sin_autorizacion) > 0 ? "t-verde" : "t-rojo"}">${fmt(c.maximo_sin_autorizacion)}</span>
+      ${sePuede && c.maximo_con_autorizacion ? `<span>Con autorización del Administrador</span><span>hasta ${fmt(c.maximo_con_autorizacion)}</span>` : ""}
+      <span>Capital en la calle</span><span>${fmt(Number(c.capital_en_la_calle) + Number(c.aprobado_sin_entregar))} de ${fmt(c.tope_cliente)}</span>
+      <span>Préstamos activos o aprobados</span><span${Number(c.prestamos_activos) >= Number(c.max_prestamos) ? ' class="t-rojo"' : ""}>${fmt(c.prestamos_activos)} de ${fmt(c.max_prestamos)}</span>
+    </div>
+    ${lista(c.no_se_puede_solicitar, "rojo")}${lista(c.frenos, "rojo")}${lista(c.condiciones, "ambar")}
+    ${(c.avisos ?? []).map((x) => `<p class="pista">${esc(x.texto)}</p>`).join("")}
+    ${(c.no_se_puede_solicitar ?? []).some((x) => x.codigo === "FICHA_INCOMPLETA") || (c.condiciones ?? []).some((x) => x.codigo === "REVISION_VENCIDA") ? `<p><button type="button" class="secundario" data-ir-ficha>Ir a la ficha</button></p>` : ""}
+    ${(c.no_se_puede_solicitar ?? []).filter((x) => x.codigo === "SOLICITUD_ABIERTA" && x.prestamo_id).map((x) => `<p><button type="button" class="secundario" data-ir-solicitud="${esc(x.prestamo_id)}">Ir a la solicitud abierta</button></p>`).join("")}`;
+}
+function htmlNotasSolicitud(n, sol = null) {
+  const filas = [];
+  if (sol?.monto) filas.push(["Pidió", `${fmt(sol.monto)}${sol.cuotas ? ` en ${cuotaN(sol.cuotas)}` : ""}`]);
+  if (sol && typeof sol.en_domicilio === "boolean") filas.push(["Tomada en su domicilio", sol.en_domicilio ? "Sí" : "No"]);
+  if (sol?.solicitado_el) filas.push(["Cargada el", `${fecha(sol.solicitado_el)}${sol.cargo ? `, por ${sol.cargo}` : ""}`]);
+  if (n?.frecuencia_dicha) filas.push(["Dice que puede pagar", FRECUENCIAS_DICHAS[n.frecuencia_dicha]?.replace(" (escribila en la nota)", "") ?? n.frecuencia_dicha]);
+  if (n?.monto_dicho) filas.push(["Podría pagar por vez", fmt(n.monto_dicho)]);
+  const sinPalabras = !n || !n.frecuencia_dicha && !n.monto_dicho && !n.palabras;
+  return `${filas.length ? `<div class="datos">${filas.map(([a, b]) => `<span>${esc(a)}</span><span>${esc(b)}</span>`).join("")}</div>` : ""}
+    ${n?.palabras ? `<p class="pista">Lo que dijo: “${esc(n.palabras)}”</p>` : ""}
+    ${sinPalabras ? `<p class="pista">No se anotó nada de lo que dijo el cliente.</p>` : ""}`;
+}
+function htmlPuntaje() {
+  return `<p class="pista">Todavía no se calcula. Cuando el departamento de riesgo esté activo, acá va a aparecer el puntaje del cliente y la categoría sugerida para decidir.</p>`;
+}
+async function vistaSolicitud(clientePre = null) {
+  const clientes = await nombresClientes();
+  const activos = [...clientes.values()].filter((c) => c.estado !== "inactivo").sort((a, b) => String(a.nombre ?? "").localeCompare(String(b.nombre ?? ""), "es"));
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Préstamos</button></p>
+    <h2>Nueva solicitud</h2>
+    <label>Nombre del cliente <input id="buscar" autocomplete="off" placeholder="Escribí parte del nombre"></label>
+    <div id="encontrados"></div>
+    <div id="sol-cuerpo"></div>`;
+  $("#volver").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
+  avisoPendiente(contenido, () => vistaSolicitud(clientePre));
+  const normal = (t) => String(t ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const buscar = $("#buscar");
+  const listar = () => {
+    const q = normal(buscar.value).trim();
+    const lugar = $("#encontrados");
+    if (q.length < 2) {
+      lugar.innerHTML = "";
+      return;
+    }
+    const partes = q.split(/\s+/);
+    const hallados = activos.filter((c) => partes.every((x) => normal(c.nombre).includes(x))).slice(0, 8);
+    lugar.innerHTML = hallados.length ? `<table><tbody>${hallados.map((c) => `<tr class="clic" data-cl="${c.cliente_id}"><td>${esc(c.nombre ?? "(sin nombre)")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">No hay ningún cliente con ese nombre.</p><p><button type="button" class="secundario" id="alta">Dar de alta al cliente</button></p>`;
+    lugar.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => elegir(tr.dataset.cl)));
+    $("#alta")?.addEventListener("click", () => {
+      marcarMenu("clientes");
+      vistaAltaCliente().catch((err) => aviso(err.message, "error"));
+    });
+  };
+  buscar.addEventListener("input", listar);
+  const elegir = (cl) => {
+    buscar.value = clientes.get(cl)?.nombre ?? "";
+    $("#encontrados").innerHTML = "";
+    formularioSolicitud(cl, clientes.get(cl)?.nombre ?? "(sin nombre)").catch((err) => aviso(err.message, "error"));
+  };
+  if (clientePre && clientes.has(clientePre)) elegir(clientePre);
+  else buscar.focus();
+}
+async function formularioSolicitud(cl, nombre) {
+  const cuerpo = $("#sol-cuerpo");
+  cuerpo.innerHTML = `<h3>Condición de ${esc(nombre)}</h3><div id="condicion"><p class="pista">Leyendo…</p></div>
+    <form id="f-solicitud" novalidate>
+      <h3>Lo que pide</h3>
+      <div class="fila">
+        <label>Monto que pide <input name="monto" inputmode="numeric" required></label>
+        <label>En cuántas cuotas <input name="cuotas" type="number" min="1" max="60" inputmode="numeric" required></label>
+      </div>
+      <fieldset class="opciones"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
+        <label><span><input type="radio" name="domicilio" value="si"> Sí, en su casa</span></label>
+        <label><span><input type="radio" name="domicilio" value="no"> No (en otro lugar, por teléfono o por WhatsApp)</span></label></fieldset>
+      <fieldset><legend>Verificación de la CI, en persona</legend>
+        <label><span><input type="checkbox" name="verif_foto"> Vi la CI original y la foto es del cliente</span></label>
+        <label><span><input type="checkbox" name="verif_nombre"> El nombre de la CI coincide con la ficha</span></label></fieldset>
+      <h3>Lo que dijo el cliente</h3>
+      <p class="pista">Solo para acordarse: no fija nada del préstamo. Todo es opcional.</p>
+      <div class="fila">
+        <label>Cada cuánto dice que puede pagar <select name="frecuencia"><option value="">Sin dato</option>
+          ${Object.entries(FRECUENCIAS_DICHAS).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("")}</select></label>
+        <label>Cuánto podría pagar por vez <input name="monto_por_vez" inputmode="numeric"></label>
+      </div>
+      <label>Nota (sus palabras) <textarea name="palabras" maxlength="500" rows="3"></textarea></label>
+      <p class="botones"><button type="button" class="secundario" id="cancelar">Cancelar</button>
+        <button type="submit">Guardar la solicitud</button></p>
+    </form>`;
+  const form = $("#f-solicitud");
+  $("#cancelar").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
+  const numero = (v) => {
+    try {
+      return v === "" || v == null ? null : entero(v);
+    } catch {
+      return null;
+    }
+  };
+  let cond = null;
+  let turno = 0;
+  let espera = null;
+  const verCondicion = async () => {
+    const mio = ++turno;
+    let c = null;
+    try {
+      c = await leerCondicion(cl, numero(form.elements.monto.value));
+    } catch {
+      c = null;
+    }
+    if (mio !== turno) return;
+    cond = c;
+    const lugar = $("#condicion");
+    lugar.innerHTML = htmlCondicion(c);
+    lugar.querySelector("[data-ir-ficha]")?.addEventListener("click", () => {
+      marcarMenu("clientes");
+      vistaFicha(cl).catch((err) => aviso(err.message, "error"));
+    });
+    lugar.querySelector("[data-ir-solicitud]")?.addEventListener("click", (e) => vistaAprobarSolicitud(e.currentTarget.dataset.irSolicitud).catch((err) => aviso(err.message, "error")));
+  };
+  form.elements.monto.addEventListener("input", () => {
+    clearTimeout(espera);
+    espera = setTimeout(verCondicion, 400);
+  });
+  await verCondicion();
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const boton = form.querySelector("button[type=submit]");
+    boton.disabled = true;
+    aviso("");
+    try {
+      if (leerPendiente()) throw new Error("Hay un préstamo a medio cargar. Terminalo con Reintentar o descartalo antes de cargar otra solicitud.");
+      const fd = new FormData(form);
+      const monto = numero(fd.get("monto"));
+      const cuotas = numero(fd.get("cuotas"));
+      if (!monto) throw new Error("Falta el monto que pide el cliente.");
+      if (!cuotas || cuotas > 60) throw new Error("Falta en cuántas cuotas lo quiere pagar (de 1 a 60).");
+      const dom = fd.get("domicilio") === "si" ? true : fd.get("domicilio") === "no" ? false : null;
+      if (dom === null) throw new Error("Indicá si tomaste la solicitud en el domicilio del cliente.");
+      if (fd.get("verif_foto") !== "on" || fd.get("verif_nombre") !== "on") {
+        throw new Error("Falta verificar en persona que la foto de la CI es del cliente y que el nombre coincide con la ficha.");
+      }
+      const bloqueo = cond?.no_se_puede_solicitar?.[0];
+      if (bloqueo) throw new Error(bloqueo.texto);
+      const notas = {};
+      if (fd.get("frecuencia")) notas.frecuencia = fd.get("frecuencia");
+      if (String(fd.get("monto_por_vez") ?? "").trim() !== "") {
+        const m = numero(fd.get("monto_por_vez"));
+        if (!m) throw new Error("Lo que podría pagar por vez va en guaraníes, sin decimales.");
+        notas.monto_por_vez = m;
+      }
+      const palabras = String(fd.get("palabras") ?? "").trim();
+      if (palabras) notas.palabras = palabras;
+      if (notas.frecuencia === "OTRA" && !notas.palabras) throw new Error("Con “otra” frecuencia, escribí en la nota cuál dijo el cliente.");
+      const pr = crypto.randomUUID();
+      const pendiente = {
+        prestamo_id: pr,
+        cliente_id: cl,
+        nombre,
+        monto,
+        hasta: 1,
+        creado: (/* @__PURE__ */ new Date()).toISOString(),
+        cmd: { solicitar: crypto.randomUUID(), aprobar: crypto.randomUUID(), entregar: crypto.randomUUID() },
+        solicitar: {
+          prestamo_id: pr,
+          cliente_id: cl,
+          monto,
+          cuotas,
+          captacion_in_situ: dom,
+          verif_ci_foto: true,
+          verif_ci_nombre: true,
+          ...Object.keys(notas).length ? { notas } : {}
+        }
+      };
+      guardarPendiente(pendiente);
+      const listo = await ejecutarPendiente(pendiente);
+      if (!listo) {
+        contenido.querySelector(".pendiente")?.remove();
+        avisoPendiente(contenido, () => vistaSolicitud(cl));
+      }
+    } catch (err) {
+      aviso(err.message, "error");
+    } finally {
+      boton.disabled = false;
+    }
+  });
+}
+async function vistaSolicitudesPorAprobar() {
+  const [lista, clientes] = await Promise.all([leer(sb.rpc("solicitudes_por_aprobar")), nombresClientes()]);
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Préstamos</button></p>
+    <h2>Solicitudes por aprobar</h2>
+    ${lista.length === 0 ? `<p class="pista">No hay solicitudes esperando.</p>` : `
+    <table><thead><tr><th>Cliente</th><th class="n">Pide</th><th class="n">Espera</th></tr></thead>
+    <tbody>${lista.map((s) => `<tr class="clic" data-pr="${s.prestamo_id}">
+      <td>${esc(clientes.get(s.cliente_id)?.nombre ?? "-")}${s.condicion_al_cargar && s.condicion_al_cargar !== "APTO" ? ` <span class="t-ambar">(${esc(RESULTADO_CONDICION[s.condicion_al_cargar]?.[0].toLowerCase() ?? "")} al cargar)</span>` : ""}</td>
+      <td class="n">${fmt(s.monto_solicitado)} en ${esc(s.numero_cuotas)}</td>
+      <td class="n">${Number(s.dias_esperando) === 0 ? "hoy" : `${fmt(s.dias_esperando)} ${Number(s.dias_esperando) === 1 ? "día" : "días"}`}</td></tr>`).join("")}
+    </tbody></table>`}
+    <p class="botones"><button id="nueva" class="secundario">Nueva solicitud</button></p>`;
+  $("#volver").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
+  $("#nueva").addEventListener("click", () => vistaSolicitud().catch((err) => aviso(err.message, "error")));
+  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaAprobarSolicitud(tr.dataset.pr).catch((err) => aviso(err.message, "error"))));
+}
+async function vistaAprobarSolicitud(pr) {
+  const [[p], [ag]] = await Promise.all([
+    leer(sb.from("proyecciones_prestamo").select("*").eq("prestamo_id", pr)),
+    leer(sb.from("aggregates").select("estado_json").eq("aggregate_id", pr))
+  ]);
+  if (!p || p.estado !== "solicitado") return vistaPrestamo(pr);
+  let lista = null;
+  try {
+    lista = await leer(sb.rpc("solicitudes_por_aprobar"));
+  } catch {
+    lista = null;
+  }
+  const s = Array.isArray(lista) ? lista.find((x) => x.prestamo_id === pr) : null;
+  if (!s) {
+    contenido.innerHTML = `
+      <p><button class="secundario" id="volver">← Préstamos</button></p>
+      <h2>Aprobar la solicitud</h2>
+      <p class="alerta a-rojo">No se pudo leer lo que registró la solicitud (lo que dijo el cliente, cuándo y quién la cargó). Para no aprobar sin verlo, probá de nuevo.</p>
+      <p class="botones"><button id="reintentar">Reintentar</button>
+        <button id="ver-prestamo" class="secundario">Abrir el préstamo</button></p>`;
+    $("#volver").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
+    $("#reintentar").addEventListener("click", () => vistaAprobarSolicitud(pr).catch((err) => aviso(err.message, "error")));
+    $("#ver-prestamo").addEventListener("click", () => vistaPrestamo(pr).catch((err) => aviso(err.message, "error")));
+    return;
+  }
+  return vistaNuevoPrestamo(p.cliente_id, {
+    prestamo_id: pr,
+    monto: Number(p.monto_solicitado),
+    cuotas: ag?.estado_json?.numero_cuotas ?? null,
+    en_domicilio: ag?.estado_json?.captacion_in_situ,
+    solicitado_el: s.solicitado_el ?? null,
+    cargo: s.cargo ?? null,
+    notas: { frecuencia_dicha: s.frecuencia_dicha, monto_dicho: s.monto_dicho, palabras: s.palabras }
+  });
+}
+async function vistaNuevoPrestamo(clientePre, sol = null) {
+  if (!sol) return vistaSolicitud(clientePre);
+  const [clientes, listaCajas] = await Promise.all([nombresClientes(), cajas()]);
+  const activos = [...clientes.values()].filter((c) => c.estado !== "inactivo" || c.cliente_id === clientePre);
+  const opcionesCliente = sol ? activos.filter((c) => c.cliente_id === clientePre) : activos;
+  const hoy = hoyNegocio();
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">${sol ? "← Préstamo" : "← Préstamos"}</button></p>
+    <h2>${sol ? "Aprobar la solicitud" : "Nuevo préstamo"}</h2>
+    ${sol ? `<h3>Lo que registró la solicitud</h3><div id="sol-registro">${htmlNotasSolicitud(sol.notas, sol)}</div>
+      <h3>Condición del cliente hoy</h3><div id="sol-condicion"><p class="pista">Leyendo…</p></div>
+      <h3>Puntaje</h3>${htmlPuntaje()}` : ""}
+    <form id="f-nuevo" novalidate>
+      <label>Cliente <select name="cliente" required>
+        ${sol ? "" : `<option value="">Elegir…</option>`}
+        ${opcionesCliente.map((c) => `<option value="${c.cliente_id}"${c.cliente_id === clientePre ? " selected" : ""}>${esc(c.nombre ?? "(sin nombre)")}</option>`).join("")}
+      </select></label>
+      <div id="margen"></div>
+      <div id="situacion"></div>
+      <label>Monto a prestar <input name="monto" inputmode="numeric" required${sol?.monto ? ` value="${fmt(sol.monto)}"` : ""}></label>
+      ${sol ? `<p class="pista">Pidió ${fmt(sol.monto)}${sol.cuotas ? ` en ${cuotaN(sol.cuotas)}` : ""}.</p>` : ""}
+      <fieldset class="opciones"><legend>Calcular por</legend>
+        <label><span><input type="radio" name="calculo" value="manual" checked> Valor de la cuota</span></label>
+        <label><span><input type="radio" name="calculo" value="frances"> Tasa de interés (sistema francés)</span></label>
+      </fieldset>
+      <div class="fila">
+        <label>Número de cuotas <input name="cuotas" type="number" min="1" max="60" inputmode="numeric" required${sol?.cuotas ? ` value="${sol.cuotas}" readonly` : ""}></label>
+        <label data-solo="manual">Valor de la cuota <input name="cuota" inputmode="numeric"></label>
+        <label data-solo="frances" hidden>Tasa mensual (%) <input name="tasa" inputmode="decimal" value="20"></label>
+      </div>
+      <label>Frecuencia <select name="frecuencia">${Object.entries(FRECUENCIA).map(([k, t]) => `<option value="${k}">${t}</option>`).join("")}</select></label>
+      <div class="fila" data-solo="manual">
+        <label data-dia>Día fijo de pago (opcional, 1 a 31) <input name="dia" type="number" min="1" max="31" inputmode="numeric"></label>
+        <label>Primer pago <input name="primer" type="date" value="${primerPagoSugerido(hoy, "mensual", null)}"></label>
+      </div>
+      <p class="pista" data-solo="frances" hidden>En el sistema francés las cuotas vencen cada 30, 15 o 7 días desde la entrega.</p>
+      <div class="fila">
+        <label>Sale de <select name="caja" required>${listaCajas.map((c) => `<option value="${c.id}">${esc(c.nombre)}</option>`).join("")}</select></label>
+        <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option></select></label>
+      </div>
+      ${sol ? sol.en_domicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: para aprobar hace falta la visita al domicilio.</p>` : "" : `<fieldset class="opciones" id="c-solicitud"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
+        <label><span><input type="radio" name="domicilio" value="si"> Sí, en su casa</span></label>
+        <label><span><input type="radio" name="domicilio" value="no"> No (en otro lugar, por teléfono o por WhatsApp)</span></label></fieldset>
+      <fieldset><legend>Verificación de la CI, en persona</legend>
+        <label><span><input type="checkbox" name="verif_foto"> Vi la CI original y la foto es del cliente</span></label>
+        <label><span><input type="checkbox" name="verif_nombre"> El nombre de la CI coincide con la ficha</span></label></fieldset>`}
+      <h3>Para aprobar</h3>
+      ${sol ? "" : `<p class="pista">No hace falta si solo guardás la solicitud.</p>`}
+      ${htmlControles()}
+      <h3>Resumen</h3>
+      <div id="resumen">${htmlResumen(null, "manual")}</div>
+      ${sol?.cuotas ? `<p class="pista">Las cuotas quedaron fijadas en la solicitud.</p>` : ""}
+      <p class="botones"><button type="button" class="secundario" id="cancelar">Cancelar</button>
+        ${sol ? `<button type="button" class="secundario" id="solo-aprobar">Solo aprobar</button>
+        <button type="submit">Aprobar y entregar</button>` : `<button type="button" class="secundario" id="solo-solicitud">Guardar solo la solicitud</button>
+        <button type="submit">Crear préstamo</button>`}</p>
+    </form>
+    ${sol ? `<form id="f-rechazar-sol"><h3>Rechazar la solicitud</h3>
+      <p class="pista">Si no se le presta, se rechaza con el motivo. Así el cliente puede cargar otra solicitud más adelante.</p>
+      <label>Motivo <input name="motivo" maxlength="300" required></label>
+      <div><button type="submit" class="secundario">Rechazar</button></div></form>` : ""}`;
+  if (sol) {
+    formulario(
+      $("#f-rechazar-sol"),
+      "credito_rechazar",
+      (fd) => ({ prestamo_id: sol.prestamo_id, motivo: String(fd.get("motivo")) }),
+      () => vistaPrestamo(sol.prestamo_id),
+      (d) => revisarAntes({
+        titulo: "¿Rechazar esta solicitud?",
+        filas: [
+          ["Cliente", clientes.get(clientePre)?.nombre ?? "(sin nombre)"],
+          ["Monto solicitado", fmt(sol.monto)],
+          ["Motivo", d.motivo]
+        ],
+        alertas: [["El rechazo no se puede deshacer. Para prestarle después hay que cargar una solicitud nueva.", "rojo"]],
+        confirmar: "Rechazar"
+      })
+    );
+  }
+  const form = $("#f-nuevo");
+  const volver = () => (sol ? vistaPrestamo(sol.prestamo_id) : vistaPrestamos()).catch((err) => aviso(err.message, "error"));
+  $("#volver").addEventListener("click", volver);
+  $("#cancelar").addEventListener("click", volver);
+  avisoPendiente(contenido, () => vistaNuevoPrestamo(clientePre, sol));
+  const campo = (n) => form.elements[n];
+  const modo = () => form.querySelector("input[name=calculo]:checked").value;
+  let primerTocado = false;
+  campo("primer").addEventListener("input", () => {
+    primerTocado = true;
+  });
+  const numero = (v) => {
+    try {
+      return v === "" || v == null ? null : entero(v);
+    } catch {
+      return null;
+    }
+  };
+  let margen = null;
+  let estadoCl = null;
+  let situacion = [];
+  const enDomicilio = () => {
+    if (sol) return sol.en_domicilio === false ? false : sol.en_domicilio === true ? true : null;
+    const v = form.querySelector("input[name=domicilio]:checked")?.value;
+    return v === "si" ? true : v === "no" ? false : null;
+  };
+  const cond = () => condiciones(estadoCl, situacion, {
+    monto: numero(campo("monto").value) ?? 0,
+    cuotas: numero(campo("cuotas").value) ?? 0,
+    enDomicilio: enDomicilio(),
+    entrega: true
+  });
+  const ajustar = () => ajustarControles($("#c-aprobar"), cond());
+  const verSituacion = async (cl) => {
+    const lugar = $("#situacion");
+    estadoCl = null;
+    situacion = [];
+    if (!cl) {
+      lugar.innerHTML = "";
+      ajustar();
+      return;
+    }
+    try {
+      estadoCl = await estadoOtorgamiento(cl);
+    } catch {
+      estadoCl = null;
+    }
+    if (campo("cliente").value !== cl) return;
+    situacion = situacionCliente(estadoCl, hoy);
+    lugar.innerHTML = htmlSituacion(estadoCl, situacion);
+    lugar.querySelector("[data-ir-ficha]")?.addEventListener("click", () => {
+      marcarMenu("clientes");
+      vistaFicha(cl).catch((err) => aviso(err.message, "error"));
+    });
+    ajustar();
+  };
+  const verMargen = async () => {
+    const cl = campo("cliente").value;
+    const caja = $("#margen");
+    margen = null;
+    await verSituacion(cl);
+    if (!cl) {
+      caja.innerHTML = "";
+      return;
+    }
+    try {
+      margen = await margenCliente(cl, sol?.prestamo_id ?? null);
+    } catch {
+      caja.innerHTML = `<p class="alerta a-ambar">No se pudo leer cuánto tiene el cliente en la calle.</p>`;
+      return;
+    }
+    const m = margen;
+    caja.innerHTML = `<div class="datos">
+      <span>Capital en la calle</span><span>${fmt(m.capital + m.aprobado)} de ${fmt(PARAM.tope_cliente)}</span>
+      <span>Préstamos activos</span><span${m.libres <= 0 ? ' class="t-rojo"' : ""}>${fmt(m.activos)} de ${PARAM.max_prestamos}</span>
+      <span>Le podés prestar hasta</span><span class="${m.maximo > 0 && m.libres > 0 ? "t-verde" : "t-rojo"}">${fmt(m.maximo)}</span></div>`;
+  };
+  let ultima = null;
+  let turno = 0;
+  let espera = null;
+  const parametros = () => {
+    const md = modo();
+    const frecuencia = campo("frecuencia").value;
+    const tasa = Number(String(campo("tasa").value).replace(",", ".")) / 100;
+    return {
+      p_modo: md,
+      p_monto: numero(campo("monto").value),
+      p_cuotas: numero(campo("cuotas").value),
+      p_frecuencia: frecuencia,
+      p_cuota: md === "manual" ? numero(campo("cuota").value) : null,
+      p_tasa_mensual: md === "frances" && campo("tasa").value !== "" && Number.isFinite(tasa) ? tasa : null,
+      p_primer_pago: md === "manual" ? campo("primer").value || null : null,
+      p_dia_fijo: md === "manual" && frecuencia === "mensual" ? numero(campo("dia").value) : null
+    };
+  };
+  const simular = async () => {
+    const p = parametros();
+    const falta = !p.p_monto || !p.p_cuotas || (p.p_modo === "manual" ? !p.p_cuota : p.p_tasa_mensual === null);
+    const mio = ++turno;
+    if (falta) {
+      ultima = null;
+      $("#resumen").innerHTML = htmlResumen(null, p.p_modo);
+      return null;
+    }
+    const s = await leer(sb.rpc("simular_prestamo_nuevo", p));
+    if (mio !== turno) return null;
+    ultima = { p, s };
+    $("#resumen").innerHTML = htmlResumen(s, p.p_modo);
+    return s;
+  };
+  const programar = () => {
+    clearTimeout(espera);
+    espera = setTimeout(() => simular().catch((err) => aviso(err.message, "error")), 350);
+  };
+  const ajustarModo = () => {
+    const md = modo();
+    form.querySelectorAll("[data-solo]").forEach((el) => {
+      el.hidden = el.dataset.solo !== md;
+    });
+    form.querySelector("[data-dia]").hidden = campo("frecuencia").value !== "mensual";
+  };
+  const proponerPrimer = () => {
+    if (primerTocado) return;
+    campo("primer").value = primerPagoSugerido(hoy, campo("frecuencia").value, numero(campo("dia").value));
+  };
+  form.addEventListener("input", (e) => {
+    if (e.target.name === "cliente") verMargen();
+    if (["calculo", "frecuencia"].includes(e.target.name)) ajustarModo();
+    if (["frecuencia", "dia"].includes(e.target.name)) proponerPrimer();
+    if (["monto", "cuotas", "domicilio"].includes(e.target.name)) ajustar();
+    programar();
+  });
+  form.addEventListener("change", (e) => {
+    if (e.target.name === "domicilio") ajustar();
+  });
+  ajustarModo();
+  ajustar();
+  if (clientePre) verMargen();
+  if (sol) programar();
+  if (sol) {
+    leerCondicion(clientePre, sol.monto, sol.prestamo_id).then((c) => {
+      const l = $("#sol-condicion");
+      if (l) l.innerHTML = htmlCondicion(c);
+    }).catch(() => {
+      const l = $("#sol-condicion");
+      if (l) l.innerHTML = htmlCondicion(null);
+    });
+  }
+  const seguir = async (hasta, boton) => {
+    boton.disabled = true;
+    aviso("");
+    try {
+      const fd = new FormData(form);
+      if (leerPendiente()) throw new Error("Hay un préstamo a medio cargar. Terminalo con Reintentar o descartalo antes de crear otro.");
+      const cl = fd.get("cliente");
+      if (!cl) throw new Error("Elegí el cliente.");
+      const nombre = clientes.get(cl)?.nombre ?? "(sin nombre)";
+      const falta = situacion.find((x) => x.tipo === "falta");
+      if (falta) throw new Error(`${falta.texto} Completalo en la ficha antes de seguir.`);
+      let extraSolicitud = {};
+      const leerSolicitud = () => {
+        if (sol) return;
+        const dom = enDomicilio();
+        if (dom === null) throw new Error("Indicá si tomaste la solicitud en el domicilio del cliente.");
+        if (fd.get("verif_foto") !== "on" || fd.get("verif_nombre") !== "on") {
+          throw new Error("Falta verificar en persona que la foto de la CI es del cliente y que el nombre coincide con la ficha.");
+        }
+        extraSolicitud = { captacion_in_situ: dom, verif_ci_foto: true, verif_ci_nombre: true };
+      };
+      const pr = sol?.prestamo_id ?? crypto.randomUUID();
+      const cmd = { solicitar: crypto.randomUUID(), aprobar: crypto.randomUUID(), entregar: crypto.randomUUID() };
+      if (hasta === 1) {
+        const monto = numero(fd.get("monto"));
+        const cuotas = numero(fd.get("cuotas"));
+        if (!monto) throw new Error("Falta el monto que pide el cliente.");
+        if (!cuotas || cuotas > 60) throw new Error("Falta el número de cuotas (de 1 a 60).");
+        leerSolicitud();
+        const pendiente2 = {
+          prestamo_id: pr,
+          cliente_id: cl,
+          nombre,
+          monto,
+          hasta: 1,
+          creado: (/* @__PURE__ */ new Date()).toISOString(),
+          cmd,
+          solicitar: { prestamo_id: pr, cliente_id: cl, monto, cuotas, ...extraSolicitud }
+        };
+        guardarPendiente(pendiente2);
+        const listo2 = await ejecutarPendiente(pendiente2);
+        if (!listo2) {
+          contenido.querySelector(".pendiente")?.remove();
+          avisoPendiente(contenido, () => vistaNuevoPrestamo(clientePre, sol));
+        }
+        return;
+      }
+      if (hasta === 3 && !fd.get("caja")) throw new Error("No hay ninguna caja para sacar la plata.");
+      clearTimeout(espera);
+      const s = await simular();
+      if (!s) throw new Error("Completá monto, cuotas y valor de la cuota o tasa.");
+      if (!s.ok) throw new Error(s.error);
+      leerSolicitud();
+      const p = ultima.p;
+      const freno = situacion.find((x) => x.tipo === "freno");
+      if (freno) throw new Error(`${freno.texto} No se puede aprobar.`);
+      const c = condiciones(estadoCl, situacion, { monto: s.monto, cuotas: s.cuotas, enDomicilio: enDomicilio(), entrega: hasta === 3 });
+      const ctrl = leerControles(fd, c, { aprobar: true, entrega: hasta === 3 });
+      const cajaNombre = listaCajas.find((c2) => c2.id === fd.get("caja"))?.nombre ?? "Caja";
+      const m = margen ?? await margenCliente(cl, null).catch(() => null);
+      const pasaAlAprobar = hasta === 2 && m && s.monto > m.maximo;
+      const pasa = c.tope || pasaAlAprobar;
+      const sinLugar = m && m.libres <= 0;
+      const alertas = [...situacion.filter((x) => x.tipo === "freno").map((x) => [x.texto, "rojo"]), ...ctrl.alertas];
+      if (pasaAlAprobar) alertas.push([`Pasa el tope de ${fmt(PARAM.tope_cliente)} del cliente por ${fmt(s.monto - m.maximo)}. Para entregarlo va a hacer falta la autorización del Administrador.`, "ambar"]);
+      if (sinLugar && !situacion.some((x) => x.tipo === "freno")) alertas.push([`Quedaría con ${fmt(m.activos + 1)} préstamos; el máximo es ${PARAM.max_prestamos}.`, "rojo"]);
+      if (!m) alertas.push(["No se pudo comprobar el máximo del cliente.", "ambar"]);
+      if (sol?.monto && s.monto > sol.monto) alertas.push([`Es más de lo que pidió el cliente (${fmt(sol.monto)}).`, "ambar"]);
+      const venc = s.vencimientos;
+      const plazo = avisosPlazo(s);
+      alertas.push(...plazo.alertas);
+      const ok = await revisarAntes({
+        titulo: hasta === 2 ? "Revisá antes de aprobar" : sol ? "Revisá antes de aprobar y entregar" : "Revisá antes de crear el préstamo",
+        filas: [
+          ["Cliente", nombre],
+          ["Cómo se calcula", p.p_modo === "manual" ? "Por valor de la cuota" : "Por tasa (sistema francés)"],
+          ...sol?.monto ? [["Monto solicitado", fmt(sol.monto)]] : [],
+          [hasta === 2 ? "Monto a aprobar" : "Monto a prestar", fmt(s.monto), pasa ? "ambar" : void 0],
+          ["Cuotas", `${cuotaN(s.cuotas)} de ${fmt(s.cuota)}, ${FRECUENCIA[s.frecuencia].toLowerCase()}`],
+          ["Total a pagar", fmt(s.total)],
+          ["Interés", `${fmt(s.interes)} (${pct(s.interes / s.monto)})`],
+          plazo.fila,
+          [p.p_modo === "manual" ? "Tasa mensual resultante" : "Tasa mensual", pct(s.tasa_mensual), plazo.tasaAlta ? "ambar" : void 0],
+          ["Primer pago", fecha(venc[0]), plazo.pronto ? "ambar" : void 0],
+          ["Último pago", fecha(venc[venc.length - 1])],
+          ...hasta === 3 ? [["Sale de", `${cajaNombre}, ${fd.get("metodo")}`]] : [],
+          ["Solicitud tomada en el domicilio", enDomicilio() === null ? "Sin dato" : enDomicilio() ? "Sí" : "No", enDomicilio() === false ? "ambar" : void 0],
+          ...ctrl.filas,
+          ...m ? [
+            ["Quedaría en la calle", `${fmt(m.capital + m.aprobado + s.monto)} de ${fmt(PARAM.tope_cliente)}`, pasa ? "ambar" : void 0],
+            ["Préstamos activos", `${fmt(m.activos + 1)} de ${PARAM.max_prestamos}`, sinLugar ? "rojo" : void 0]
+          ] : []
+        ],
+        alertas,
+        confirmar: hasta === 2 ? "Aprobar" : sol ? "Aprobar y entregar" : "Crear préstamo"
+      });
+      if (!ok) return;
+      const pendiente = {
+        prestamo_id: pr,
+        cliente_id: cl,
+        nombre,
+        monto: s.monto,
+        modo: p.p_modo,
+        hasta,
+        creado: (/* @__PURE__ */ new Date()).toISOString(),
+        cmd,
+        solicitar: { prestamo_id: pr, cliente_id: cl, monto: s.monto, cuotas: s.cuotas, ...extraSolicitud },
+        aprobar: p.p_modo === "manual" ? { prestamo_id: pr, monto_aprobado: s.monto, modo: "manual", cuota: s.cuota, frecuencia: s.frecuencia, ...ctrl.aprobar } : { prestamo_id: pr, monto_aprobado: s.monto, modo: "frances", tasa: p.p_tasa_mensual, frecuencia: s.frecuencia, ...ctrl.aprobar },
+        entregar: p.p_modo === "manual" ? { prestamo_id: pr, instrumento_id: fd.get("caja"), metodo_entrega: fd.get("metodo"), primer_pago: p.p_primer_pago, dia_fijo: p.p_dia_fijo, ...ctrl.entregar } : { prestamo_id: pr, instrumento_id: fd.get("caja"), metodo_entrega: fd.get("metodo"), tasa: p.p_tasa_mensual, frecuencia: s.frecuencia, comision_envio: 0, ...ctrl.entregar }
+      };
+      guardarPendiente(pendiente);
+      const listo = await ejecutarPendiente(pendiente);
+      if (!listo) {
+        contenido.querySelector(".pendiente")?.remove();
+        avisoPendiente(contenido, () => vistaNuevoPrestamo(clientePre, sol));
+      }
+    } catch (err) {
+      aviso(err.message, "error");
+    } finally {
+      boton.disabled = false;
+    }
+  };
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    seguir(3, form.querySelector("button[type=submit]"));
+  });
+  $("#solo-solicitud")?.addEventListener("click", (e) => seguir(1, e.currentTarget));
+  $("#solo-aprobar")?.addEventListener("click", (e) => seguir(2, e.currentTarget));
+}
+async function vistaClientes() {
+  const [clientes, fichas, carpetas] = await Promise.all([
+    nombresClientes().then((m) => [...m.values()]),
+    leer(sb.from("vista_ficha_contacto").select("cliente_id,ficha_completa")),
+    leer(sb.from("vista_ficha_carpeta").select("cliente_id"))
+  ]);
+  const conCarpeta = new Set(carpetas.map((x) => x.cliente_id));
+  const incompleta = new Set(fichas.filter((x) => !x.ficha_completa).map((x) => x.cliente_id));
+  const sinFicha = (id) => incompleta.has(id) || !fichas.some((x) => x.cliente_id === id);
+  contenido.innerHTML = `
+    <h2>Clientes</h2>
+    <p class="botones"><button id="nuevo-cliente">Nuevo cliente</button></p>
+    ${clientes.length === 0 ? "<p>Todavía no hay clientes.</p>" : `
+    <table><thead><tr><th>Nombre</th><th>Estado</th></tr></thead><tbody>
+    ${clientes.map((c) => `<tr class="clic" data-cl="${esc(c.cliente_id)}"><td>${esc(c.nombre ?? "(sin nombre)")}${sinFicha(c.cliente_id) ? ` <span class="estado e-solicitado">ficha incompleta</span>` : ""}${conCarpeta.has(c.cliente_id) ? "" : ` <span class="estado e-solicitado">sin carpeta</span>`}</td><td>${est(c.estado)}</td></tr>`).join("")}
+    </tbody></table>`}`;
+  $("#nuevo-cliente").addEventListener("click", () => vistaAltaCliente().catch((err) => aviso(err.message, "error")));
+  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaFicha(tr.dataset.cl).catch((err) => aviso(err.message, "error"))));
+}
+const CANALES = [
+  ["RECOMENDACION_CLIENTE_BUEN_HISTORIAL", "Recomendado por un cliente con buen historial"],
+  ["RECOMENDACION_CLIENTE_CON_MORA", "Recomendado por un cliente con mora"],
+  ["CAPTACION_CALLE", "Lo captamos en la calle"],
+  ["CAPTACION_FERIA", "Lo captamos en una feria"],
+  ["OTRO", "Otro (describilo)"]
+];
+const GRUPOS_FICHA = [
+  ["Identidad", [
+    ["primer_nombre", "Primer nombre", 40, "", true],
+    ["segundo_nombre", "Segundo nombre", 40],
+    ["apellido1", "Primer apellido", 60, "", true],
+    ["apellido2", "Segundo apellido", 60],
+    ["tipo_documento", "Documento", 10, "doc", true],
+    ["cedula", "Número de CI (solo números)", 30, "numero", true],
+    ["fecha_nacimiento", "Fecha de nacimiento", 10, "fecha"]
+  ]],
+  ["Contacto", [
+    ["telefono", "Teléfono principal", 30, "tel", true],
+    ["telefono2", "Teléfono 2", 30, "tel"],
+    ["telefono3", "Teléfono 3", 30, "tel"],
+    ["telefono4", "Teléfono 4", 30, "tel"],
+    ["telefono5", "Teléfono 5", 30, "tel"],
+    ["whatsapp", "WhatsApp (si es otro número)", 30, "tel"]
+  ]],
+  ["Domicilio", [
+    ["direccion", "Calle y número", 200, "", true],
+    ["barrio", "Barrio", 80, "barrio", true],
+    ["ciudad", "Ciudad", 80, "", true],
+    ["referencia", "Referencia", 200],
+    ["ubicacion_gps", "Ubicación GPS", 300],
+    ["nis", "NIS (ANDE)", 40]
+  ]],
+  ["Cómo llegó", [["canal_captacion", "Cómo llegó el cliente", 40, "canal", true], ["canal_descripcion", "Descripción (si es Otro)", 200]]],
+  ["Trabajo", [
+    ["empresa", "Empresa", 120],
+    ["sucursal", "Sucursal", 80],
+    ["cargo", "Cargo", 80],
+    ["ingresos", "Ingresos (Gs)", 20, "numero"]
+  ]],
+  ["Otros", [["cuenta", "Cuenta", 40], ["notas", "Notas", 1e3, "texto"]]]
+];
+const CAMPOS_FICHA = GRUPOS_FICHA.flatMap(([, cs]) => cs);
+const GRUPOS_VER = GRUPOS_FICHA.map(([g, cs], i) => [g, i === 0 ? [["nombres", "Nombres (dato anterior)"], ...cs] : cs]);
+const NUMERICOS = ["cedula", "telefono", "telefono2", "telefono3", "telefono4", "telefono5", "whatsapp"];
+const soloDigitos = (t) => String(t ?? "").replace(/\D/g, "");
+function linkWhatsApp(t) {
+  let d = soloDigitos(t);
+  if (!d) return null;
+  if (d.startsWith("0")) d = "595" + d.slice(1);
+  else if (!d.startsWith("595")) d = "595" + d;
+  return `https://wa.me/${d}`;
+}
+function linkMapa(t) {
+  const m = String(t ?? "").match(/^\s*(-?\d{1,2}(?:\.\d+)?)\s*[,; ]\s*(-?\d{1,3}(?:\.\d+)?)\s*$/);
+  if (!m || Math.abs(+m[1]) > 90 || Math.abs(+m[2]) > 180) return null;
+  return `https://www.google.com/maps?q=${m[1]},${m[2]}`;
+}
+const fecha = (f) => f ? (/* @__PURE__ */ new Date(`${String(f).slice(0, 10)}T12:00:00`)).toLocaleDateString("es-PY") : "-";
+async function nombresDe(ids) {
+  if (!ids?.length) return [];
+  const filas = await leer(sb.from("vista_clientes").select("cliente_id,nombre").in("cliente_id", ids));
+  return ids.map((id) => filas.find((c) => c.cliente_id === id)?.nombre ?? "otro cliente");
+}
+function valorFicha(f, k) {
+  const v = f[k];
+  if (v === null || v === void 0 || v === "") return "-";
+  if (k === "fecha_nacimiento") return `${esc(fecha(v))}${f.edad != null ? ` (${esc(f.edad)} años)` : ""}`;
+  if (k === "ingresos") return esc(fmt(v));
+  if (k === "canal_captacion") return esc(CANALES.find(([c]) => c === v)?.[1] ?? v);
+  if (k === "ubicacion_gps") {
+    const m = linkMapa(v);
+    return m ? `<a href="${esc(m)}" target="_blank" rel="noopener">Ver en el mapa</a>` : esc(v);
+  }
+  return esc(v);
+}
+function campoFicha([k, t, max, tipo, obl], g, fijo) {
+  const ast = obl ? ' <span class="obligatorio" title="obligatorio">*</span>' : "";
+  const req = obl ? " required" : "";
+  const val = esc(k === "ingresos" && g[k] != null && g[k] !== "" ? fmt(g[k]) : g[k] ?? "");
+  if (tipo === "texto") return `<label>${t}${ast} <textarea name="${k}" maxlength="${max}">${esc(g[k] ?? "")}</textarea></label>`;
+  if (tipo === "fecha") return `<label>${t}${ast} <input name="${k}" type="date" min="1900-01-01" value="${val}"></label>`;
+  if (tipo === "doc") return `<label>${t}${ast} <select name="${k}"${req}><option value="CI">Cédula de identidad (CI)</option></select></label>`;
+  if (tipo === "canal") {
+    if (fijo) return `<label>${t} <input value="${esc(CANALES.find(([c]) => c === g[k])?.[1] ?? g[k])}" disabled></label>
+      <p class="pista">Cómo llegó el cliente no se cambia una vez cargado.</p>`;
+    return `<label>${t}${ast} <select name="${k}"${req}><option value="">Elegí una opción</option>
+      ${CANALES.map(([c, n]) => `<option value="${c}"${g[k] === c ? " selected" : ""}>${esc(n)}</option>`).join("")}</select></label>`;
+  }
+  if (k === "canal_descripcion" && fijo) return g[k] ? `<label>${t} <input value="${val}" disabled></label>` : "";
+  const extra = tipo === "tel" ? ' inputmode="tel"' : tipo === "numero" ? ' inputmode="numeric"' : tipo === "barrio" ? ' list="lista-barrios" autocomplete="off"' : "";
+  return `<label>${t}${ast} <input name="${k}" maxlength="${max}"${extra}${req} value="${val}"></label>`;
+}
+function formularioFicha(g, fijo) {
+  return `${GRUPOS_FICHA.map(([t, cs]) => `<fieldset><legend>${t}</legend>${cs.map((c) => campoFicha(c, g, fijo)).join("")}</fieldset>`).join("")}
+    <datalist id="lista-barrios"></datalist>
+    <p class="pista">Los datos con <span class="obligatorio">*</span> son obligatorios. El nombre del cliente se arma con los nombres y los apellidos.</p>`;
+}
+async function cargarBarrios(form) {
+  try {
+    const bs = await leer(sb.from("vista_barrios").select("barrio,clientes").order("clientes", { ascending: false }));
+    form.querySelector("#lista-barrios").innerHTML = bs.map((b) => `<option value="${esc(b.barrio)}"></option>`).join("");
+  } catch {
+  }
+}
+function datosFicha(fd, fijos = {}) {
+  const d = Object.fromEntries(CAMPOS_FICHA.map(([k]) => [k, String(fd.get(k) ?? "").trim()]));
+  Object.assign(d, fijos);
+  for (const k of NUMERICOS) {
+    if (/[^\d\s.\-+()]/.test(d[k])) throw new Error(`${CAMPOS_FICHA.find(([c]) => c === k)[1].replace(/ \(.*\)$/, "")}: solo números.`);
+    d[k] = soloDigitos(d[k]);
+  }
+  const falta = CAMPOS_FICHA.filter(([k, , , , obl]) => obl && !d[k]).map(([, t]) => t.replace(/ \(.*\)$/, "")).map((t) => t[0].toLowerCase() + t.slice(1));
+  if (falta.length) throw new Error(`Falta: ${falta.join(", ")}.`);
+  if (d.canal_captacion === "OTRO" && !d.canal_descripcion) throw new Error("Falta describir cómo llegó el cliente (Otro).");
+  if (d.canal_captacion !== "OTRO") d.canal_descripcion = "";
+  return d;
+}
+function avisoGuardado(r) {
+  const partes = [];
+  if (r.cedula_en_otros_clientes > 0) partes.push("la CI ya está en otro cliente");
+  if (r.telefono_en_otros_clientes > 0) partes.push("un teléfono ya está en otro cliente");
+  if (r.barrio_parecido) partes.push(`el barrio se parece a "${r.barrio_parecido}", que ya está cargado (si es el mismo, corregilo en Editar datos)`);
+  aviso(partes.length ? `Guardado, pero ${partes.join("; ")}.` : "Guardado.", partes.length ? "atencion" : "ok");
+}
+async function vistaAltaCliente() {
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Clientes</button></p>
+    <h2>Nuevo cliente</h2>
+    <form id="f-cliente">${formularioFicha({ tipo_documento: "CI" }, false)}
+      ${camposCarpeta("")}
+      <div><button type="submit">Registrar cliente</button></div></form>`;
+  const form = $("#f-cliente");
+  $("#volver").addEventListener("click", () => vistaClientes().catch((err) => aviso(err.message, "error")));
+  cargarBarrios(form);
+  const nuevoId = crypto.randomUUID();
+  formulario(form, "cliente_registrar", (fd) => {
+    const d = datosFicha(fd);
+    return { cliente_id: nuevoId, ...d, carpeta: datosCarpeta(fd) };
+  }, (resultado) => vistaFicha(nuevoId, resultado));
+  form.querySelector("[name=primer_nombre]").focus();
+}
+const CARPETA_RE = /^[A-Z0-9][A-Z0-9-]{0,19}$/;
+function camposCarpeta(numero, conMotivo = false) {
+  return `<fieldset><legend>Cédula en papel <span class="obligatorio">*</span></legend>
+    <label>Número de carpeta <input name="carpeta_numero" maxlength="20" autocomplete="off" value="${esc(numero ?? "")}"
+      placeholder="Ej. 12 o A-07"></label>
+    <label><span><input type="checkbox" name="cedula_vista"> Vi la cédula original en persona y guardé la copia (frente y dorso) en esta carpeta</span></label>
+    ${conMotivo ? `<label>Motivo del cambio <input name="carpeta_motivo" maxlength="300" placeholder="10 caracteres o más"></label>` : ""}
+    <p class="pista">La copia no se sube a la app: queda en la carpeta, bajo llave.</p></fieldset>`;
+}
+function datosCarpeta(fd) {
+  const numero = String(fd.get("carpeta_numero") ?? "").trim().toUpperCase();
+  if (!numero) throw new Error("Falta el número de la carpeta en papel donde guardaste la copia de la cédula.");
+  if (!CARPETA_RE.test(numero)) throw new Error("Número de carpeta: letras, números y guion, hasta 20 (por ejemplo 12 o A-07).");
+  if (fd.get("cedula_vista") !== "on") throw new Error("Falta marcar que viste la cédula original en persona y guardaste la copia en la carpeta.");
+  return { numero, cedula_vista: true };
+}
+function seccionCarpeta(cl, k) {
+  const lugar = $("#carpeta");
+  if (!lugar) return;
+  const ver = () => {
+    lugar.innerHTML = k ? `<div class="datos"><span>Carpeta</span><span>${esc(k.numero_carpeta)}</span>
+           <span>Cédula vista en persona</span><span>${fecha(k.fecha_hecho)}${k.carpeta_version > 1 ? ` (cambio ${k.carpeta_version - 1})` : ""}</span></div>
+         <p><button type="button" class="secundario" id="carpeta-cambiar">Cambiar carpeta</button></p>` : `<p class="alerta a-ambar">Falta la carpeta en papel de la cédula. Sin ella no se puede cargar una solicitud.</p>
+         <p><button type="button" class="secundario" id="carpeta-cambiar">Registrar carpeta</button></p>`;
+    $("#carpeta-cambiar").addEventListener("click", editar);
+  };
+  const editar = () => {
+    lugar.innerHTML = `<form id="f-carpeta">${camposCarpeta("", !!k)}
+      <p class="botones"><button type="submit">Guardar carpeta</button> <button type="button" class="secundario" id="carpeta-cancelar">Cancelar</button></p></form>`;
+    $("#carpeta-cancelar").addEventListener("click", ver);
+    formulario($("#f-carpeta"), "ficha_carpeta_guardar", (fd) => {
+      const c = datosCarpeta(fd);
+      const motivo = String(fd.get("carpeta_motivo") ?? "").trim();
+      if (k && motivo.length < 10) throw new Error("Cambiar la carpeta necesita un motivo de 10 caracteres o más.");
+      return { cliente_id: cl, numero: c.numero, cedula_vista: true, ...k ? { motivo } : {} };
+    }, async (r) => {
+      await vistaFicha(cl);
+      aviso(r?.cambio === false ? "Esa carpeta ya estaba registrada." : "Carpeta guardada.");
+    });
+  };
+  ver();
+}
+const GRUPOS_REVISION = [["identidad", "Identidad (CI y su vencimiento)"], ["domicilio", "Domicilio"], ["actividad", "Trabajo o negocio"]];
+async function datosParaPrestar(cl) {
+  const lugar = $("#otorg");
+  let e = null;
+  try {
+    e = await estadoOtorgamiento(cl);
+  } catch {
+    e = null;
+  }
+  if (!lugar || !lugar.isConnected) return;
+  if (!e) {
+    lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron leer los datos para prestar.</p>`;
+    return;
+  }
+  const d = e.datos;
+  const s = situacionCliente(e, hoyNegocio()).filter((x) => x.tipo !== "duplicado");
+  const mostrarForm = (abierto) => {
+    const g = d ?? {};
+    const tipo = g.tipo_cliente ?? "";
+    lugar.innerHTML = `${resumen()}
+      <form id="f-otorg"${abierto ? "" : " hidden"}>
+        <label>Tipo de cliente <select name="tipo_cliente" required><option value="">Elegir…</option>
+          ${Object.entries(TIPOS_CLIENTE).map(([k, t]) => `<option value="${k}"${k === tipo ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
+        <div class="fila"><label>Vencimiento de la CI <input type="date" name="ci_vencimiento" value="${esc(String(g.ci_vencimiento ?? "").slice(0, 10))}" required></label>
+        <label><span data-t-inicio>Ingreso al trabajo o inicio del negocio</span> <input type="date" name="fecha_inicio_actividad" max="${hoyNegocio()}" value="${esc(String(g.fecha_inicio_actividad ?? "").slice(0, 10))}" required></label></div>
+        <label data-o="ruc">RUC <input name="ruc" maxlength="20" inputmode="numeric" value="${esc(g.ruc ?? "")}"></label>
+        <label data-o="dom">Domicilio del negocio <input name="domicilio_negocio" maxlength="200" value="${esc(g.domicilio_negocio ?? "")}"></label>
+        ${d ? `<fieldset><legend>Revisé hoy con el cliente</legend>
+          ${GRUPOS_REVISION.map(([k, t]) => `<label><span><input type="checkbox" name="rev_${k}"> ${esc(t)}</span></label>`).join("")}
+          <p class="pista">Marcá lo que revisaste hoy con el cliente, aunque no haya cambiado. Si cambiás el vencimiento de la CI o un dato del trabajo o negocio, ese grupo queda revisado hoy aunque no lo marques. El domicilio del cliente se cambia en la ficha de contacto: acá cuenta como revisado solo si lo marcás. Guardar sin marcar ni cambiar nada no renueva ninguna revisión.</p></fieldset>` : ""}
+        <div><button type="submit">Guardar datos para prestar</button>${d ? ` <button type="button" class="secundario" id="otorg-cancelar">Cancelar</button>` : ""}</div>
+      </form>`;
+    const form = $("#f-otorg");
+    const ajustarTipo = () => {
+      const t = form.elements.tipo_cliente.value;
+      form.querySelector('[data-o="ruc"]').hidden = t !== "INDEPENDIENTE_FORMAL";
+      form.querySelector('[data-o="dom"]').hidden = !t || t === "DEPENDIENTE";
+      form.querySelector("[data-t-inicio]").textContent = t === "DEPENDIENTE" ? "Ingreso al trabajo actual" : t ? "Inicio del negocio" : "Ingreso al trabajo o inicio del negocio";
+    };
+    form.elements.tipo_cliente.addEventListener("change", ajustarTipo);
+    ajustarTipo();
+    $("#otorg-cancelar")?.addEventListener("click", () => mostrarForm(false));
+    $("#otorg-editar")?.addEventListener("click", () => mostrarForm(true));
+    formulario(form, "ficha_otorgamiento_guardar", (fd) => {
+      const t = String(fd.get("tipo_cliente") ?? "");
+      if (!t) throw new Error("Elegí el tipo de cliente.");
+      return {
+        cliente_id: cl,
+        tipo_cliente: t,
+        ci_vencimiento: String(fd.get("ci_vencimiento") ?? ""),
+        fecha_inicio_actividad: String(fd.get("fecha_inicio_actividad") ?? ""),
+        ...t === "INDEPENDIENTE_FORMAL" ? { ruc: String(fd.get("ruc") ?? "").trim() } : {},
+        ...t !== "DEPENDIENTE" ? { domicilio_negocio: String(fd.get("domicilio_negocio") ?? "").trim() } : {},
+        revisados: GRUPOS_REVISION.map(([k]) => k).filter((k) => fd.get(`rev_${k}`) === "on")
+      };
+    }, () => datosParaPrestar(cl));
+  };
+  const resumen = () => {
+    if (!d) return `<p class="alerta a-rojo">Faltan los datos para prestar: sin ellos no se le puede cargar una solicitud.</p>`;
+    const meses = Number(d.meses_antiguedad);
+    return `<div class="datos">
+        <span>Tipo de cliente</span><span>${esc(TIPOS_CLIENTE[d.tipo_cliente] ?? d.tipo_cliente)}</span>
+        <span>Vencimiento de la CI</span><span>${fecha(d.ci_vencimiento)}</span>
+        <span>${d.tipo_cliente === "DEPENDIENTE" ? "En el trabajo desde" : "Negocio desde"}</span><span>${fecha(d.fecha_inicio_actividad)} (${fmt(meses)} ${meses === 1 ? "mes" : "meses"})</span>
+        ${d.ruc ? `<span>RUC</span><span>${esc(d.ruc)}</span>` : ""}
+        ${d.domicilio_negocio ? `<span>Domicilio del negocio</span><span>${esc(d.domicilio_negocio)}</span>` : ""}
+        <span>Revisado</span><span>identidad ${fecha(d.revisado_identidad)}, domicilio ${fecha(d.revisado_domicilio)}, trabajo o negocio ${fecha(d.revisado_actividad)}</span>
+      </div>
+      ${s.map((x) => `<p class="alerta a-${COLOR_SITUACION[x.tipo]}">${esc(x.texto)}</p>`).join("")}
+      <p><button type="button" class="secundario" id="otorg-editar">Actualizar o revisar</button></p>`;
+  };
+  mostrarForm(!d);
+}
+async function vistaFicha(cl, guardado) {
+  const [[cliente], [ficha], [res], prestamos, pagos, historial, [carpeta]] = await Promise.all([
+    leer(sb.from("vista_clientes").select("cliente_id,nombre,estado,fecha_alta").eq("cliente_id", cl)),
+    leer(sb.from("vista_ficha_contacto").select("*").eq("cliente_id", cl)),
+    leer(sb.rpc("ficha_resumen_cliente", { p_cliente_id: cl })),
+    leer(sb.rpc("ficha_prestamos_cliente", { p_cliente_id: cl })),
+    leer(sb.rpc("ficha_pagos_cliente", { p_cliente_id: cl })),
+    leer(sb.from("ficha_contacto").select("ficha_version,telefono,direccion,creado_en,anonimizado_en").eq("cliente_id", cl).order("ficha_version", { ascending: false })),
+    leer(sb.from("vista_ficha_carpeta").select("numero_carpeta,carpeta_version,fecha_hecho").eq("cliente_id", cl))
+  ]);
+  if (!cliente) {
+    aviso("No se encontró el cliente.", "error");
+    return vistaClientes();
+  }
+  const f = ficha ?? {};
+  const r = res ?? {};
+  const atraso = Number(r.dias_atraso_hoy ?? 0);
+  const tel = soloDigitos(f.telefono || f.telefono2);
+  const wa = linkWhatsApp(f.whatsapp || f.telefono);
+  const [conCedula, conTelefono] = await Promise.all([nombresDe(f.cedula_repetida_con), nombresDe(f.telefono_repetido_con)]);
+  const alertas = [
+    conCedula.length ? `La misma cédula está cargada en: ${conCedula.join(", ")}. Revisá si es la misma persona antes de prestarle.` : "",
+    conTelefono.length ? `Comparte teléfono con: ${conTelefono.join(", ")}. Si es un familiar, está bien; si no, revisalo antes de prestarle.` : ""
+  ].filter(Boolean);
+  const falta = f.ficha_version ? f.ficha_falta ?? [] : ["todos los datos obligatorios"];
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Clientes</button></p>
+    <h2>${esc(cliente.nombre ?? "(sin nombre)")} ${est(cliente.estado)}</h2>
+    <div class="datos">
+      <span>Capital en la calle</span><span>${fmt(r.capital_en_la_calle)} de ${fmt(PARAM.tope_cliente)}</span>
+      <span>Préstamos activos</span><span>${fmt(r.prestamos_activos)} de ${PARAM.max_prestamos}${r.prestamos_cerrados ? `, ${fmt(r.prestamos_cerrados)} cerrados` : ""}</span>
+      <span>Hoy</span><span>${atraso > 0 ? `<span class="estado e-vencido">${atraso} días de atraso</span>` : r.prestamos_activos ? `<span class="estado e-vigente">Al día</span>` : "Sin préstamos activos"}</span>
+      <span>Cómo paga</span><span>${r.pagos ? `${fmt(r.pagos)} pagos, ${fmt(r.pagos_con_atraso)} con atraso${r.pagos_anulados ? `, ${fmt(r.pagos_anulados)} anulados` : ""}. Último: ${fecha(r.ultimo_pago)}` : "Todavía no pagó nada"}</span>
+      <span>Cliente desde</span><span>${fecha(cliente.fecha_alta)}</span>
+    </div>
+    ${falta.length ? `<p class="alerta a-rojo" id="ficha-falta">Ficha incompleta. Falta: ${esc(falta.join(", "))}. Tocá Editar datos para completarla.</p>` : ""}
+    ${alertas.map((t) => `<p class="alerta a-ambar">${esc(t)}</p>`).join("")}
+    <p class="botones">
+      ${tel ? `<a class="boton" href="tel:${esc(tel)}">Llamar</a>` : ""}
+      ${wa ? `<a class="boton" href="${esc(wa)}" target="_blank" rel="noopener">WhatsApp</a>` : ""}
+      <button class="secundario" id="editar">Editar datos</button>
+      ${cliente.estado !== "inactivo" ? `<button class="secundario" id="nuevo-prestamo">Nueva solicitud</button>` : ""}
+    </p>
+    ${f.ficha_version ? GRUPOS_VER.map(([g, cs]) => {
+    const llenos = cs.filter(([k]) => f[k] !== null && f[k] !== void 0 && f[k] !== "");
+    return llenos.length ? `<h3>${g}</h3><div class="datos">${llenos.map(([k, t]) => `<span>${t}</span><span>${valorFicha(f, k)}</span>`).join("")}</div>` : "";
+  }).join("") : "<p>Todavía no tiene datos cargados. Tocá Editar datos para cargarlos.</p>"}
+    <div id="edicion" hidden></div>
+    <h3>Datos para prestar</h3>
+    <div id="otorg"><p class="pista">Leyendo…</p></div>
+    <h3>Cédula en papel</h3>
+    <div id="carpeta"></div>
+    <h3>Préstamos</h3>
+    ${prestamos.length === 0 ? "<p>Sin préstamos.</p>" : `
+    <table><thead><tr><th>Estado</th><th class="n">Monto</th><th class="n">Saldo</th><th class="n">Atraso</th></tr></thead><tbody>
+    ${prestamos.map((p) => `<tr class="clic" data-pr="${esc(p.prestamo_id)}"><td>${est(p.estado)}</td><td class="n">${fmt(p.monto)}</td><td class="n">${fmt(p.saldo_capital)}</td><td class="n">${p.en_la_calle ? p.dias_atraso > 0 ? `${p.dias_atraso} días` : "al día" : "-"}</td></tr>`).join("")}
+    </tbody></table>`}
+    <h3>Pagos</h3>
+    ${pagos.length === 0 ? "<p>Sin pagos.</p>" : `
+    <table><thead><tr><th>Fecha</th><th class="n">Importe</th><th></th></tr></thead><tbody>
+    ${pagos.map((p) => `<tr${p.anulado ? ' class="anulado"' : ""}><td>${fecha(p.fecha_pago)}</td><td class="n">${p.anulado ? `<s>${fmt(p.importe)}</s>` : fmt(p.importe)}</td><td>${p.anulado ? "anulado" : p.con_atraso ? "con atraso" : "a tiempo"}</td></tr>`).join("")}
+    </tbody></table>`}
+    ${historial.length > 1 ? `<details><summary>Cambios en los datos (${historial.length} versiones)</summary>
+      <table><thead><tr><th>Versión</th><th>Fecha</th><th>Teléfono</th><th>Dirección</th></tr></thead><tbody>
+      ${historial.map((h) => `<tr><td>${h.ficha_version}</td><td>${fecha(h.creado_en)}</td><td>${h.anonimizado_en ? "(borrado)" : esc(h.telefono ?? "-")}</td><td>${h.anonimizado_en ? "(borrado)" : esc(h.direccion ?? "-")}</td></tr>`).join("")}
+      </tbody></table></details>` : ""}`;
+  if (guardado) avisoGuardado(guardado);
+  $("#volver").addEventListener("click", () => vistaClientes().catch((err) => aviso(err.message, "error")));
+  seccionCarpeta(cl, carpeta);
+  datosParaPrestar(cl).catch((err) => {
+    const lugar = $("#otorg");
+    if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron mostrar los datos para prestar: ${esc(err.message)}</p>`;
+  });
+  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaPrestamo(tr.dataset.pr).catch((err) => aviso(err.message, "error"))));
+  $("#nuevo-prestamo")?.addEventListener("click", () => vistaSolicitud(cl).catch((err) => aviso(err.message, "error")));
+  $("#editar").addEventListener("click", () => {
+    const ed = $("#edicion");
+    ed.hidden = false;
+    const g = { ...f, tipo_documento: "CI" };
+    if (!g.primer_nombre) {
+      const [p1, ...resto] = String(f.nombres || cliente.nombre || "").trim().split(/\s+/);
+      g.primer_nombre = p1 ?? "";
+      if (f.nombres) g.segundo_nombre = g.segundo_nombre || resto.join(" ");
+      else if (!f.apellido1) g.apellido1 = resto.join(" ");
+    }
+    for (const k of NUMERICOS) if (g[k]) g[k] = soloDigitos(g[k]);
+    const fijo = Boolean(f.canal_captacion);
+    ed.innerHTML = `<form id="f-ficha"><strong>Editar datos</strong>${formularioFicha(g, fijo)}
+      <div><button type="submit">Guardar</button> <button type="button" class="secundario" id="cancelar">Cancelar</button></div></form>`;
+    $("#cancelar").addEventListener("click", () => {
+      ed.hidden = true;
+      ed.innerHTML = "";
+    });
+    cargarBarrios($("#f-ficha"));
+    formulario(
+      $("#f-ficha"),
+      "ficha_guardar",
+      (fd) => ({ cliente_id: cl, ...datosFicha(fd, fijo ? { canal_captacion: f.canal_captacion, canal_descripcion: f.canal_descripcion ?? "" } : {}) }),
+      (resultado) => vistaFicha(cl, resultado)
+    );
+    ed.scrollIntoView({ block: "nearest" });
+  });
+}
+const pctMora = (v) => v === null || v === void 0 ? "la del préstamo" : `${String(Number(v)).replace(".", ",")}%`;
+function leerPct(texto, campo, min, max, vacio) {
+  const t = String(texto ?? "").trim().replace("%", "").trim();
+  if (t === "" && vacio) return null;
+  if (!/^\d{1,3}([.,]\d{1,2})?$/.test(t)) throw new Error(`${campo}: escribí un número con hasta 2 decimales, por ejemplo 2,24.`);
+  const n = Number(t.replace(",", "."));
+  if (n < min || n > max) throw new Error(`${campo}: va de ${String(min).replace(".", ",")} a ${max}.`);
+  return n;
+}
+async function vistaAjustesMora() {
+  const [actual] = await leer(sb.rpc("ajustes_mora"));
+  const cambios = await leer(sb.rpc("ajustes_mora_historial")).catch(() => []);
+  const a = actual ?? {};
+  contenido.innerHTML = `<h2>Ajustes de mora</h2>
+    <div class="datos">
+      <span>Tasa de mora por mes</span><span id="m-tasa">${esc(pctMora(a.tasa_mensual_pct))}</span>
+      <span>Días de gracia</span><span id="m-gracia">${esc(String(a.dias_gracia ?? "-"))}</span>
+      <span>Recargo sobre la mora</span><span id="m-recargo">${esc(pctMora(a.punitorio_pct ?? 0))}</span></div>
+    <p class="pista">La mora nunca pasa la tasa del préstamo: si el préstamo es al 5% por mes, la mora usa como mucho 5%.
+      El recargo se suma encima de la tasa. Un cambio vale desde hoy en adelante; no cambia lo ya cobrado.</p>
+    ${a.puede_cambiar ? `<form id="f-mora" class="formulario">
+      <label>Tasa de mora por mes (%)<input name="tasa" inputmode="decimal" placeholder="en blanco: la del préstamo"
+        value="${a.tasa_mensual_pct === null || a.tasa_mensual_pct === void 0 ? "" : esc(String(Number(a.tasa_mensual_pct)).replace(".", ","))}"></label>
+      <label>Días de gracia<input name="gracia" inputmode="numeric" required value="${esc(String(a.dias_gracia ?? 15))}"></label>
+      <label>Recargo sobre la mora (%)<input name="recargo" inputmode="decimal" required value="${esc(String(Number(a.punitorio_pct ?? 0)).replace(".", ","))}"></label>
+      <label>Motivo del cambio<input name="motivo" required minlength="10" maxlength="300"></label>
+      <p class="botones"><button type="submit">Guardar ajustes</button></p></form>` : `<p class="pista" id="m-solo-admin">Solo un Administrador puede cambiar estos valores.</p>`}
+    <h3>Cambios</h3>
+    ${cambios.length ? `<table id="m-cambios"><thead><tr><th>Fecha</th><th>Tasa</th><th class="n">Gracia</th><th>Recargo</th><th>Quién</th><th>Motivo</th></tr></thead><tbody>
+      ${cambios.map((c) => `<tr><td>${esc(fechaCorta(c.creado_en))}</td><td>${esc(pctMora(c.tasa_mensual_pct))}</td><td class="n">${esc(String(c.dias_gracia))}</td>
+        <td>${esc(pctMora(c.punitorio_pct))}</td><td>${esc(c.quien ?? "-")}</td><td>${esc(c.motivo ?? "")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">Todavía no hubo cambios.</p>`}`;
+  const form = $("#f-mora");
+  if (!form) return;
+  formulario(form, "mora_ajustar", (fd) => {
+    const g = String(fd.get("gracia") ?? "").trim();
+    if (!/^\d{1,2}$/.test(g) || Number(g) < 1 || Number(g) > 30) throw new Error("Días de gracia: va de 1 a 30.");
+    const motivo = String(fd.get("motivo") ?? "").trim();
+    if (motivo.length < 10) throw new Error("Escribí el motivo del cambio (10 letras como mínimo).");
+    return {
+      tasa_mensual_pct: leerPct(fd.get("tasa"), "Tasa de mora", 0.01, 100, true),
+      dias_gracia: Number(g),
+      punitorio_pct: leerPct(fd.get("recargo"), "Recargo", 0, 30, false),
+      motivo,
+      version: Number(a.version ?? 0)
+    };
+  }, () => vistaAjustesMora(), (d) => revisarAntes({
+    titulo: "Revisá los ajustes de mora",
+    filas: [
+      ["Tasa por mes", `${pctMora(a.tasa_mensual_pct)} → ${pctMora(d.tasa_mensual_pct)}`, d.tasa_mensual_pct !== (a.tasa_mensual_pct === null ? null : Number(a.tasa_mensual_pct)) ? "ambar" : void 0],
+      ["Días de gracia", `${a.dias_gracia} → ${d.dias_gracia}`, d.dias_gracia !== Number(a.dias_gracia) ? "ambar" : void 0],
+      ["Recargo", `${pctMora(a.punitorio_pct)} → ${pctMora(d.punitorio_pct)}`, d.punitorio_pct !== Number(a.punitorio_pct) ? "ambar" : void 0],
+      ["Motivo", d.motivo]
+    ],
+    alertas: [["Vale desde hoy para todos los préstamos. Lo ya cobrado no cambia.", "ambar"]],
+    confirmar: "Cambiar la mora"
+  }));
+}
+const SEGURO_JUNTO = true;
+const PERIODOS = [["hoy", "Hoy"], ["mes", "Este mes"], ["mes_pasado", "Mes pasado"], ["todo", "Desde el inicio"]];
+function rangoPeriodo(clave, hoy = hoyLocal()) {
+  const [a, m] = hoy.split("-").map(Number);
+  const iso = (y, mm, d) => `${y}-${String(mm).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  if (clave === "hoy") return { desde: hoy, hasta: hoy };
+  if (clave === "mes") return { desde: iso(a, m, 1), hasta: hoy };
+  if (clave === "mes_pasado") {
+    const y = m === 1 ? a - 1 : a, mm = m === 1 ? 12 : m - 1;
+    return { desde: iso(y, mm, 1), hasta: iso(y, mm, new Date(Date.UTC(y, mm, 0)).getUTCDate()) };
+  }
+  return { desde: null, hasta: hoy };
+}
+function conceptosCobrado(r) {
+  const n = (k) => Number(r[k] ?? 0);
+  const seguro = SEGURO_JUNTO ? n("seguro_cuota") + n("seguro_tasa") : n("seguro_cuota");
+  const interes = SEGURO_JUNTO ? n("interes") : n("interes") + n("seguro_tasa");
+  const filas = [["Capital", n("capital")], ["Interés", interes], ["Seguro", seguro], ["Mora", n("mora")]];
+  if (n("comision_envio")) filas.push(["Comisión de envío", n("comision_envio")]);
+  if (n("a_favor_cliente")) filas.push(["Quedó a favor del cliente", n("a_favor_cliente")]);
+  if (n("recuperado")) filas.push(["Recuperado de préstamos dados de baja", n("recuperado")]);
+  if (n("otros")) filas.push(["Otros", n("otros")]);
+  return filas;
+}
+async function vistaLoCobrado(clave = "mes") {
+  const { desde, hasta } = rangoPeriodo(clave);
+  const r = await leer(sb.rpc("lo_cobrado_periodo", { p_desde: desde, p_hasta: hasta }));
+  const filas = conceptosCobrado(r);
+  const sc = Number(r.seguro_cuota ?? 0), st = Number(r.seguro_tasa ?? 0);
+  const titulo = clave === "todo" ? `Hasta el ${fechaCorta(hasta)}` : desde === hasta ? `El ${fechaCorta(hasta)}` : `Del ${fechaCorta(desde)} al ${fechaCorta(hasta)}`;
+  const cobros = Number(r.cobros ?? 0), rev = Number(r.reversiones ?? 0), prs = Number(r.prestamos ?? 0);
+  contenido.innerHTML = `<h2>Lo cobrado</h2>
+    <p class="botones" id="c-periodos">${PERIODOS.map(([k, t]) => `<button data-p="${k}" class="${k === clave ? "" : "secundario"}">${t}</button>`).join("")}</p>
+    <p class="pista" id="c-rango">${esc(titulo)}</p>
+    ${r.cuadra === false || r.fondo_cuadra === false ? `<p class="alerta a-rojo" id="c-no-cuadra">Estos números no cuadran con la caja${r.cuadra === false ? ` (diferencia ${fmt(r.diferencia)})` : ""}. No los uses y avisame.</p>` : ""}
+    <div class="datos" id="c-totales">
+      <span>Entró a la caja</span><span id="c-caja">${fmt(r.entro_caja)}</span>
+      ${filas.map(([t, v]) => `<span>${esc(t)}</span><span>${fmt(v)}</span>`).join("")}</div>
+    ${SEGURO_JUNTO && st ? `<p class="pista" id="c-seguro">El seguro junta ${fmt(sc)} de los préstamos por cuota y ${fmt(st)} que es el 10% del interés de los préstamos por tasa.</p>` : ""}
+    <p class="pista" id="c-cuenta">${cobros ? `${cobros} ${cobros === 1 ? "cobro" : "cobros"} en ${prs} ${prs === 1 ? "préstamo" : "préstamos"}.` : "No hubo cobros en este período."}${rev ? ` Incluye ${rev} ${rev === 1 ? "pago anulado, que resta" : "pagos anulados, que restan"} en la fecha en que se anularon.` : ""}</p>
+    ${Number(r.de_reconstruidos ?? 0) ? `<p class="pista" id="c-reconstruidos">De lo que entró, ${fmt(r.de_reconstruidos)} vino de préstamos migrados sin el plan de cuotas original.</p>` : ""}
+    <p class="pista">Es lo que entró por cobros de préstamos. No es la ganancia: no descuenta gastos ni lo que se prestó.</p>`;
+  contenido.querySelectorAll("#c-periodos button").forEach((b) => b.addEventListener("click", () => {
+    aviso("");
+    vistaLoCobrado(b.dataset.p).catch((err) => aviso(err.message, "error"));
+  }));
+}
+async function vistaCaja() {
+  const lista = await cajas();
+  const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
+  contenido.innerHTML = `<h2>Caja</h2>
+    <table><thead><tr><th>Instrumento</th><th class="n">Saldo</th></tr></thead><tbody>
+    ${lista.map((c, i) => `<tr><td>${esc(c.nombre)}</td><td class="n">${fmt(saldos[i])}</td></tr>`).join("")}
+    </tbody></table>`;
+}
+const hoyLocal = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Asuncion" }).format(/* @__PURE__ */ new Date());
+const fechaCorta = (f) => f ? String(f).slice(0, 10).split("-").reverse().join("/") : "";
+async function vistaCopia() {
+  const ordenGuardado = localStorage.getItem("copia_orden_siguiente") ?? "";
+  contenido.innerHTML = `
+    <h2>Copia del día <span class="marca">beta</span></h2>
+    <p>Todo lo que la app registró en el día, en el formato de tu libro. Revisalo antes de pegarlo.</p>
+    <form id="f-copia">
+      <div class="fila">
+        <label>Día <input name="fecha" type="date" value="${hoyLocal()}" max="${hoyLocal()}" required></label>
+        <label>Número de orden siguiente en tu libro <input name="orden" inputmode="numeric" value="${esc(ordenGuardado)}" required></label>
+      </div>
+      <p class="pista" id="copia-orden-pista">${ordenGuardado ? "Este número es una sugerencia que quedó guardada en este teléfono la última vez que copiaste. " : ""}Antes de pegar, mirá en tu libro cuál fue el último número de orden y poné el que sigue.</p>
+      <div><button type="submit">Ver la copia</button></div>
+    </form>
+    <div id="copia"></div>`;
+  $("#f-copia").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const boton = e.target.querySelector("button[type=submit]");
+    boton.disabled = true;
+    aviso("");
+    try {
+      const fd = new FormData(e.target);
+      const orden = entero(fd.get("orden"));
+      if (orden < 1) throw new Error("El número de orden empieza en 1.");
+      const res = await copiaDelDia(String(fd.get("fecha")), orden);
+      mostrarCopia(res, orden);
+    } catch (err) {
+      aviso(err.message, "error");
+    } finally {
+      boton.disabled = false;
+    }
+  });
+}
+function mostrarCopia(res, orden) {
+  const caja = $("#copia");
+  if (res.filas.length === 0) {
+    caja.innerHTML = `<p>No hay movimientos el ${esc(fechaCorta(res.fecha))}.</p>`;
+    return;
+  }
+  const ultimo = Math.max(...res.filas.map((f) => f.orden));
+  caja.innerHTML = `
+    <p>${res.asientos} ${res.asientos === 1 ? "asiento" : "asientos"}, ${res.filas.length} filas (orden ${orden} a ${ultimo}).</p>
+    <p><button id="copiar">Copiar para pegar en el libro</button></p>
+    <div class="ancha"><table><thead><tr><th>Orden</th><th>Fecha</th><th>Cupón</th><th>Código</th><th>Nombre</th><th>Tipo</th>
+      <th>Descripción</th><th>Vence</th><th class="n">Debe</th><th class="n">Haber</th></tr></thead><tbody>
+    ${res.filas.map((f) => `<tr><td>${f.orden}</td><td>${esc(fechaCorta(f.fecha))}</td><td>${esc(f.cupon)}</td><td>${esc(f.codigo)}</td>
+      <td>${esc(f.nombre)}</td><td>${esc(f.tipo)}</td><td>${esc(f.descripcion)}</td><td>${esc(fechaCorta(f.vencimiento))}</td>
+      <td class="n">${f.debe ? fmt(f.debe) : ""}</td><td class="n">${f.haber ? fmt(f.haber) : ""}</td></tr>`).join("")}
+    </tbody></table></div>`;
+  $("#copiar").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(res.texto);
+    } catch {
+      caja.insertAdjacentHTML("beforeend", `<textarea id="copia-texto" rows="8" readonly>${esc(res.texto)}</textarea>`);
+      $("#copia-texto").select();
+      aviso("No se pudo copiar solo. Dejé el texto seleccionado: en el teléfono, mantené apretado sobre el texto y elegí Copiar; en la computadora, Ctrl+C.", "ok");
+      return;
+    }
+    localStorage.setItem("copia_orden_siguiente", String(ultimo + 1));
+    aviso(`Copiado. La próxima vez este teléfono va a sugerir el número de orden ${ultimo + 1}; mirá igual tu libro antes de pegar.`, "ok");
+  });
+}
+function vistaIngreso() {
+  $("#menu").hidden = true;
+  $("#salir").hidden = true;
+  contenido.innerHTML = `
+    <h2>Ingresar</h2>
+    <form id="f-ingreso">
+      <label>Correo <input name="correo" type="email" autocomplete="username" required></label>
+      <label>Contraseña <input name="clave" type="password" autocomplete="current-password" required></label>
+      <div><button type="submit">Ingresar</button></div></form>`;
+  $("#f-ingreso").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const { error } = await sb.auth.signInWithPassword({ email: fd.get("correo"), password: fd.get("clave") });
+    if (error) return aviso("Correo o contraseña incorrectos.", "error");
+    aviso("");
+    segundoFactor();
+  });
+}
+function qrComoImagen(q) {
+  const t = String(q).trim();
+  if (t.startsWith("<")) return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(t)}`;
+  const coma = t.indexOf(",");
+  if (t.startsWith("data:") && coma > 0) {
+    const cabeza = t.slice(0, coma), cuerpo = t.slice(coma + 1);
+    if (cabeza.includes(";base64")) return t;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(cuerpo.trimStart().startsWith("<") ? cuerpo : decodeURIComponent(cuerpo))}`;
+  }
+  return t;
+}
+async function segundoFactor() {
+  const { data: nivel } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+  if (nivel?.currentLevel === "aal2") return entrar();
+  const { data: factores } = await sb.auth.mfa.listFactors();
+  let factor = factores?.totp?.find((f) => f.status === "verified");
+  let alta = "";
+  if (!factor) {
+    for (const f of factores?.all ?? []) if (f.status !== "verified") await sb.auth.mfa.unenroll({ factorId: f.id });
+    const { data, error } = await sb.auth.mfa.enroll({ factorType: "totp", friendlyName: "app" });
+    if (error) return aviso(`No se pudo preparar el segundo factor: ${error.message}`, "error");
+    factor = data;
+    alta = `<p>Escaneá este código con tu aplicación de autenticación, o cargá la clave a mano.</p>
+      <div class="qr"><img id="qr-2fa" alt="Código QR del segundo factor"></div>
+      <p>Clave: <code>${esc(data.totp.secret)}</code></p>`;
+  }
+  contenido.innerHTML = `<h2>Segundo factor</h2>${alta}
+    <form id="f-2fa"><label>Código de 6 dígitos <input name="codigo" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label>
+    <div><button type="submit">Confirmar</button></div></form>`;
+  const qr = $("#qr-2fa");
+  if (qr && factor?.totp?.qr_code) qr.src = qrComoImagen(factor.totp.qr_code);
+  $("#f-2fa").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const code = new FormData(e.target).get("codigo");
+    const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: factor.id, code });
+    if (error) return aviso("Código incorrecto o vencido.", "error");
+    aviso("");
+    entrar();
+  });
+}
+const VISTAS = { ajustes_mora: vistaAjustesMora, lo_cobrado: vistaLoCobrado, inicio: vistaInicio, cobros: vistaCobros, prestamos: vistaPrestamos, clientes: vistaClientes, caja: vistaCaja, copia: vistaCopia };
+function marcarMenu(nombre) {
+  document.querySelectorAll("#menu button[data-vista]").forEach((b) => b.classList.toggle("activo", b.dataset.vista === nombre));
+}
+async function mostrar(nombre) {
+  marcarMenu(nombre);
+  try {
+    await VISTAS[nombre]();
+  } catch (err) {
+    aviso(err.message, "error");
+  }
+}
+function entrar() {
+  $("#menu").hidden = false;
+  $("#salir").hidden = false;
+  mostrar("inicio");
+}
+document.querySelectorAll("#menu button[data-vista]").forEach((b) => b.addEventListener("click", () => {
+  aviso("");
+  mostrar(b.dataset.vista);
+}));
+$("#salir").addEventListener("click", async () => {
+  const b = $("#salir");
+  b.disabled = true;
+  const { error } = await sb.auth.signOut();
+  b.disabled = false;
+  if (error) return aviso("No se pudo cerrar la sesión. Probá de nuevo.", "error");
+  aviso("Sesión cerrada en este teléfono.");
+  vistaIngreso();
+});
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {
+});
+const { data: inicio } = await sb.auth.getSession();
+if (inicio.session) segundoFactor();
+else vistaIngreso();

@@ -1,0 +1,35 @@
+# Publica la carpeta web/ en GitHub Pages, solo si la revisión de claves pasa.
+# Corre solo en main y solo si el repositorio es público (en privado el trabajo se salta y no usa minutos).
+name: Publicar web de pruebas
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  revisar-y-publicar:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.publicar.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Revisión de claves (frena si aparece una clave secreta)
+        run: bash scripts/revisar_claves.sh .
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+      - id: publicar
+        uses: actions/deploy-pages@v4
