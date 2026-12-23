@@ -122,8 +122,14 @@ const REGLAS = {
   CI_VENCIDA: "CI vencida",
   ANTIGUEDAD: "Antigüedad",
   REVISION_VENCIDA: "Ficha sin revisar",
-  CAMBIO_CONDICIONES: "Cambio de tasa o frecuencia"
+  CAMBIO_CONDICIONES: "Cambio de tasa o frecuencia",
+  SIN_VISITA: "Entrega sin visita"
 };
+document.addEventListener("change", (e) => {
+  if (e.target?.name !== "ent_sin_visita") return;
+  const l = e.target.closest("fieldset")?.querySelector("[data-sin-visita]");
+  if (l) l.hidden = !e.target.checked;
+});
 const EXCEPCIONES = ["CI_VENCIDA", "ANTIGUEDAD", "REVISION_VENCIDA"];
 const MOTIVO_MIN = 10;
 const EXCUSAS_PARCIAL = {
@@ -189,7 +195,7 @@ function htmlControles({ entrega = true } = {}) {
   const motivo = (n) => `<input name="${n}" maxlength="300" autocomplete="off">`;
   return `<div id="c-aprobar" class="controles">
     <label><span><input type="checkbox" name="evaluacion"> Evalué hoy al cliente y su capacidad de pago</span></label>
-    <fieldset data-c="visita" hidden><legend>Visita al domicilio (la solicitud no se tomó ahí)</legend>
+    <fieldset data-c="visita" hidden><legend>Visita al domicilio (la solicitud no se tomó ahí). Para aprobar es opcional; si no la cargás, se pide al entregar</legend>
       <div class="fila"><label>Fecha <input type="date" name="visita_fecha"></label>
       <label>Quién fue <input name="visita_resp" maxlength="80"></label></div>
       <label>Resultado <select name="visita_res"><option value="">Elegir…</option>
@@ -249,10 +255,16 @@ function leerControles(fd, c, { aprobar = true, entrega = false } = {}) {
     out.filas.push(["Evaluación del cliente", "Hecha hoy"]);
     if (c.visita) {
       const v = { fecha: txt("visita_fecha"), responsable: txt("visita_resp"), resultado: txt("visita_res") };
-      if (!v.fecha || !v.responsable || !v.resultado) throw new Error("La solicitud no se tomó en el domicilio del cliente: falta la visita (fecha, quién fue y resultado).");
-      out.aprobar.visita = v;
-      out.filas.push(["Visita al domicilio", `${fecha(v.fecha)}, ${v.responsable}: ${RESULTADOS_VISITA[v.resultado]}`, v.resultado === "CONFIRMADO" ? void 0 : "rojo"]);
-      if (v.resultado !== "CONFIRMADO") out.alertas.push(["La aprobación necesita una visita confirmada.", "rojo"]);
+      const vacia = !v.fecha && !v.responsable && !v.resultado;
+      if (vacia && entrega) throw new Error("La solicitud no se tomó en el domicilio del cliente: para entregar falta la visita (fecha, quién fue y resultado). Si todavía no se hizo, usá Solo aprobar.");
+      if (vacia) {
+        out.filas.push(["Visita al domicilio", "Sin visita: se pide al entregar", "ambar"]);
+      } else {
+        if (!v.fecha || !v.responsable || !v.resultado) throw new Error("La visita al domicilio necesita fecha, quién fue y resultado (o dejala toda vacía para cargarla al entregar).");
+        out.aprobar.visita = v;
+        out.filas.push(["Visita al domicilio", `${fecha(v.fecha)}, ${v.responsable}: ${RESULTADOS_VISITA[v.resultado]}`, v.resultado === "CONFIRMADO" ? void 0 : "rojo"]);
+        if (v.resultado !== "CONFIRMADO") out.alertas.push(["Con una visita que no confirmó el domicilio no se aprueba.", "rojo"]);
+      }
     }
     const aut = [];
     if (c.primer) {
@@ -549,7 +561,7 @@ async function cargarHistorial(pr) {
     <span class="pista">${esc(fechaHora(h.cuando))} · ${esc(quienHizo(h))}</span>
     ${h.motivo ? `<span class="pista">Motivo: ${esc(h.motivo)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-async function controlesEntrega(pr, cl, monto) {
+async function controlesEntrega(pr, cl, monto, estado = null) {
   const [lista, e] = await Promise.all([
     leer(sb.rpc("aprobados_por_entregar")).catch(() => []),
     estadoOtorgamiento(cl).catch(() => null)
@@ -560,7 +572,14 @@ async function controlesEntrega(pr, cl, monto) {
   const quedaria = Number(e?.capital_activo ?? 0) + Number(monto ?? 0);
   const tope = Boolean(e) && quedaria > PARAM.tope_cliente;
   const d = v ? Number(v.dias_restantes) : null;
-  const html = `${v ? `<div class="datos" id="entrega-plazos"><span>Aprobado el</span><span>${fecha(v.aprobado_el)}</span>
+  const visita = !!estado && estado.captacion_in_situ !== true && "verificacion_domiciliaria_ok" in estado && estado.verificacion_domiciliaria_ok !== true;
+  const html = `${visita ? `<fieldset id="entrega-visita"><legend>Visita al domicilio: la solicitud no se tomó ahí y no hubo visita al aprobar. Sin visita confirmada no se entrega</legend>
+      <div class="fila"><label>Fecha <input type="date" name="ent_visita_fecha"></label>
+      <label>Quién fue <input name="ent_visita_resp" maxlength="80"></label></div>
+      <label>Resultado <select name="ent_visita_res"><option value="">Elegir…</option>
+        ${Object.entries(RESULTADOS_VISITA).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("")}</select></label>
+      <label><span><input type="checkbox" name="ent_sin_visita"> Entregar sin visita (autorización del Administrador)</span></label>
+      <label data-sin-visita hidden>Motivo de la entrega sin visita <input name="aut_sin_visita" maxlength="300" autocomplete="off"></label></fieldset>` : ""}${v ? `<div class="datos" id="entrega-plazos"><span>Aprobado el</span><span>${fecha(v.aprobado_el)}</span>
       <span>La aprobación vence</span><span${d <= 5 ? ' class="t-ambar"' : ""}>${fecha(v.vence_el)} (${d < 0 ? "vencida" : d === 0 ? "vence hoy" : `quedan ${d} ${d === 1 ? "día" : "días"}`})</span>
       <span>Evaluación del cliente</span><span${evalVencida ? ' class="t-ambar"' : ""}>${v.evaluacion_el ? `${fecha(v.evaluacion_el)}, vale hasta el ${fecha(v.evaluacion_vence_el)}` : "Sin evaluación"}</span></div>` : ""}
     ${evalVencida ? `<label><span><input type="checkbox" name="evaluacion"> Evalué hoy al cliente de nuevo (la evaluación vale ${PARAM.dias_evaluacion} días)</span></label>` : ""}
@@ -569,6 +588,27 @@ async function controlesEntrega(pr, cl, monto) {
     const extra = {};
     const filas = [];
     const alertas = [];
+    if (visita) {
+      const vv = {
+        fecha: String(fd.get("ent_visita_fecha") ?? "").trim(),
+        responsable: String(fd.get("ent_visita_resp") ?? "").trim(),
+        resultado: String(fd.get("ent_visita_res") ?? "").trim()
+      };
+      const hayVisita = vv.fecha || vv.responsable || vv.resultado;
+      if (fd.get("ent_sin_visita") === "on") {
+        if (hayVisita) throw new Error("Cargaste la visita y marcaste entregar sin visita: va una o la otra.");
+        const m = String(fd.get("aut_sin_visita") ?? "").trim();
+        if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo de la entrega sin visita (al menos ${MOTIVO_MIN} letras).`);
+        extra.autorizaciones = [...extra.autorizaciones ?? [], { regla: "SIN_VISITA", motivo: m }];
+        filas.push([REGLAS.SIN_VISITA, m, "ambar"]);
+        alertas.push(["Se entrega sin visita al domicilio: va con la autorización del Administrador y queda con su nombre.", "ambar"]);
+      } else {
+        if (!vv.fecha || !vv.responsable || !vv.resultado) throw new Error("La solicitud no se tomó en el domicilio del cliente: para entregar falta la visita (fecha, quién fue y resultado), o la autorización del Administrador para entregar sin visita.");
+        extra.visita = vv;
+        filas.push(["Visita al domicilio", `${fecha(vv.fecha)}, ${vv.responsable}: ${RESULTADOS_VISITA[vv.resultado]}`, vv.resultado === "CONFIRMADO" ? void 0 : "rojo"]);
+        if (vv.resultado !== "CONFIRMADO") alertas.push(["La entrega necesita una visita confirmada; con una visita que no confirmó no se entrega, ni con autorización.", "rojo"]);
+      }
+    }
     if (evalVencida) {
       if (fd.get("evaluacion") !== "on") throw new Error(`La evaluación del cliente tiene más de ${PARAM.dias_evaluacion} días o no está: marcá que lo evaluaste hoy.`);
       extra.evaluacion = true;
@@ -577,7 +617,7 @@ async function controlesEntrega(pr, cl, monto) {
     if (tope) {
       const m = String(fd.get("aut_tope") ?? "").trim();
       if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo de la autorización del tope (al menos ${MOTIVO_MIN} letras).`);
-      extra.autorizaciones = [{ regla: "TOPE_CLIENTE", motivo: m }];
+      extra.autorizaciones = [...extra.autorizaciones ?? [], { regla: "TOPE_CLIENTE", motivo: m }];
       filas.push([REGLAS.TOPE_CLIENTE, m, "ambar"]);
       alertas.push([`Pasa el tope de ${fmt(PARAM.tope_cliente)} por cliente (quedaría con ${fmt(quedaria)}): va con la autorización del Administrador.`, "ambar"]);
     }
@@ -643,7 +683,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         ${m.maximo < Number(p.monto_solicitado) ? `<p class="alerta a-ambar">Lo que pidió supera el máximo por ${fmt(Number(p.monto_solicitado) - m.maximo)}: para entregarlo hace falta la autorización del Administrador.</p>` : ""}` : `<p class="alerta a-ambar">No se pudo leer cuánto tiene el cliente en la calle. Revisá el monto con cuidado.</p>`}
         <p class="pista">Pidió ${fmt(p.monto_solicitado)} en ${nCuotas ? cuotaN(nCuotas) : "- cuotas"}. Al aprobar elegís cómo se calcula (valor de la cuota o tasa) y ves el resumen antes de confirmar.</p>
         <div id="notas-sol"></div>
-        ${enDomicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: para aprobar hace falta la visita al domicilio.</p>` : ""}
+        ${enDomicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: la visita al domicilio se carga al aprobar o al entregar; sin visita confirmada no se entrega.</p>` : ""}
         <div><button type="button" id="ir-aprobar">Aprobar</button></div></div>
       <form id="f-rechazar"><strong>Rechazar</strong>
         <label>Motivo <input name="motivo" maxlength="300" required></label>
@@ -674,7 +714,7 @@ async function vistaPrestamo(pr, opciones = {}) {
     const [md] = await leer(sb.rpc("modo_prestamo_app", { p_prestamo_id: pr }));
     const n = Number(ag?.estado_json?.numero_cuotas);
     const hoy = hoyNegocio();
-    const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado);
+    const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado, ag?.estado_json);
     let ultEntrega = { extra: {}, filas: [], alertas: [] };
     acc.innerHTML = `
       <form id="f-entrega-manual"><strong>Entregar</strong>
@@ -747,7 +787,7 @@ async function vistaPrestamo(pr, opciones = {}) {
       });
     });
   } else if (p.estado === "aprobado") {
-    const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado);
+    const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado, ag?.estado_json);
     const [cond] = await leer(sb.rpc("condiciones_aprobadas", { p_prestamo_id: pr })).catch(() => []);
     const tasaAprobada = cond ? Number(cond.tasa_mensual) : null;
     const textoTasa = (t) => String(Math.round(t * 1e6) / 1e4).replace(".", ",");
@@ -1143,7 +1183,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.30";
+export const VERSION_APP = "0.31";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -1566,7 +1606,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
         <label><span><input type="radio" name="calculo" value="frances"> Tasa de interés (sistema francés)</span></label>
       </fieldset>
       <div class="fila">
-        <label>Número de cuotas <input name="cuotas" type="number" min="1" max="60" inputmode="numeric" required${sol?.cuotas ? ` value="${sol.cuotas}" readonly` : ""}></label>
+        <label>Número de cuotas <input name="cuotas" type="number" min="1" max="${sol ? 360 : 60}" inputmode="numeric" required${sol?.cuotas ? ` value="${sol.cuotas}"` : ""}></label>
         <label data-solo="manual">Valor de la cuota <input name="cuota" inputmode="numeric"></label>
         <label data-solo="frances" hidden>Tasa mensual (%) <input name="tasa" inputmode="decimal" value="20"></label>
       </div>
@@ -1580,7 +1620,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
         <label>Sale de <select name="caja" required>${listaCajas.map((c) => `<option value="${c.id}">${esc(c.nombre)}</option>`).join("")}</select></label>
         <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option><option value="deposito">Depósito</option><option value="giro">Giro</option></select></label>
       </div>
-      ${sol ? sol.en_domicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: para aprobar hace falta la visita al domicilio.</p>` : "" : `<fieldset class="opciones" id="c-solicitud"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
+      ${sol ? sol.en_domicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: la visita al domicilio se puede cargar ahora o al entregar; sin visita confirmada no se entrega.</p>` : "" : `<fieldset class="opciones" id="c-solicitud"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
         <label><span><input type="radio" name="domicilio" value="si"> Sí, en su casa</span></label>
         <label><span><input type="radio" name="domicilio" value="no"> No (en otro lugar, por teléfono o por WhatsApp)</span></label></fieldset>
       <fieldset><legend>Verificación de la CI, en persona</legend>
@@ -1591,7 +1631,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       ${htmlControles()}
       <h3>Resumen</h3>
       <div id="resumen">${htmlResumen(null, "manual")}</div>
-      ${sol?.cuotas ? `<p class="pista">Las cuotas quedaron fijadas en la solicitud.</p>` : ""}
+      ${sol?.cuotas ? `<p class="pista">Las cuotas salen de la solicitud (${cuotaN(sol.cuotas)}); las podés cambiar según tu criterio.</p>` : ""}
       <p class="botones"><button type="button" class="secundario" id="cancelar">Cancelar</button>
         ${sol ? `<button type="button" class="secundario" id="solo-aprobar">Solo aprobar</button>
         <button type="submit">Aprobar y entregar</button>` : `<button type="button" class="secundario" id="solo-solicitud">Guardar solo la solicitud</button>
@@ -1835,6 +1875,8 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       if (sinLugar && !situacion.some((x) => x.tipo === "freno")) alertas.push([`Quedaría con ${fmt(m.activos + 1)} préstamos; el máximo es ${PARAM.max_prestamos}.`, "rojo"]);
       if (!m) alertas.push(["No se pudo comprobar el máximo del cliente.", "ambar"]);
       if (sol?.monto && s.monto > sol.monto) alertas.push([`Es más de lo que pidió el cliente (${fmt(sol.monto)}).`, "ambar"]);
+      const cambioCuotas = Boolean(sol?.cuotas) && Number(s.cuotas) !== Number(sol.cuotas);
+      if (cambioCuotas) alertas.push([`Cambiaste las cuotas: pidió ${cuotaN(sol.cuotas)} y se aprueban ${cuotaN(s.cuotas)}. Queda registrado.`, "ambar"]);
       const venc = s.vencimientos;
       const plazo = avisosPlazo(s);
       alertas.push(...plazo.alertas);
@@ -1845,7 +1887,8 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
           ["Cómo se calcula", p.p_modo === "manual" ? "Por valor de la cuota" : "Por tasa (sistema francés)"],
           ...sol?.monto ? [["Monto solicitado", fmt(sol.monto)]] : [],
           [hasta === 2 ? "Monto a aprobar" : "Monto a prestar", fmt(s.monto), pasa ? "ambar" : void 0],
-          ["Cuotas", `${cuotaN(s.cuotas)} de ${fmt(s.cuota)}, ${FRECUENCIA[s.frecuencia].toLowerCase()}`],
+          ...cambioCuotas ? [["Cuotas que pidió", cuotaN(sol.cuotas)]] : [],
+          ["Cuotas", `${cuotaN(s.cuotas)} de ${fmt(s.cuota)}, ${FRECUENCIA[s.frecuencia].toLowerCase()}`, cambioCuotas ? "ambar" : void 0],
           ["Total a pagar", fmt(s.total)],
           ["Interés", `${fmt(s.interes)} (${pct(s.interes / s.monto)})`],
           plazo.fila,
@@ -1874,7 +1917,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
         creado: (/* @__PURE__ */ new Date()).toISOString(),
         cmd,
         solicitar: { prestamo_id: pr, cliente_id: cl, monto: s.monto, cuotas: s.cuotas, ...extraSolicitud },
-        aprobar: p.p_modo === "manual" ? { prestamo_id: pr, monto_aprobado: s.monto, modo: "manual", cuota: s.cuota, frecuencia: s.frecuencia, ...ctrl.aprobar } : { prestamo_id: pr, monto_aprobado: s.monto, modo: "frances", tasa: p.p_tasa_mensual, frecuencia: s.frecuencia, ...ctrl.aprobar },
+        aprobar: p.p_modo === "manual" ? { prestamo_id: pr, monto_aprobado: s.monto, cuotas: s.cuotas, modo: "manual", cuota: s.cuota, frecuencia: s.frecuencia, ...ctrl.aprobar } : { prestamo_id: pr, monto_aprobado: s.monto, cuotas: s.cuotas, modo: "frances", tasa: p.p_tasa_mensual, frecuencia: s.frecuencia, ...ctrl.aprobar },
         entregar: p.p_modo === "manual" ? { prestamo_id: pr, instrumento_id: fd.get("caja"), metodo_entrega: fd.get("metodo"), primer_pago: p.p_primer_pago, dia_fijo: p.p_dia_fijo, ...ctrl.entregar } : { prestamo_id: pr, instrumento_id: fd.get("caja"), metodo_entrega: fd.get("metodo"), tasa: p.p_tasa_mensual, frecuencia: s.frecuencia, comision_envio: 0, ...ctrl.entregar }
       };
       guardarPendiente(pendiente);
