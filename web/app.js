@@ -349,6 +349,40 @@ async function nombresClientes() {
   const filas = await leer(sb.from("vista_clientes").select("cliente_id,nombre,estado").order("nombre"));
   return new Map(filas.map((f) => [f.cliente_id, f]));
 }
+const MAX_SUGERENCIAS = 5;
+const sinAcentos = (t) => String(t ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const palabrasDe = (t) => sinAcentos(t).split(/[^a-z0-9]+/).filter(Boolean);
+export function sugerirClientes(lista, texto, max = MAX_SUGERENCIAS) {
+  const q = palabrasDe(texto).sort((a, b) => b.length - a.length);
+  if (!q.length) return [];
+  const junto = palabrasDe(texto).join(" ");
+  const hallados = [];
+  for (const c of lista) {
+    const ps = palabrasDe(c.nombre);
+    const usadas = /* @__PURE__ */ new Set();
+    const ok = q.every((x) => {
+      const i = ps.findIndex((p, j) => !usadas.has(j) && p.startsWith(x));
+      if (i < 0) return false;
+      usadas.add(i);
+      return true;
+    });
+    if (ok) hallados.push({ c, primero: ps.join(" ").startsWith(junto) ? 0 : 1 });
+  }
+  return hallados.sort((a, b) => a.primero - b.primero || String(a.c.nombre ?? "").localeCompare(String(b.c.nombre ?? ""), "es")).slice(0, max).map((h) => h.c);
+}
+function buscadorClientes(input, lugar, lista, alElegir, { sinHallados, conEstado = false } = {}) {
+  const pintar = () => {
+    if (!palabrasDe(input.value).length) {
+      lugar.innerHTML = "";
+      return;
+    }
+    const hallados = sugerirClientes(lista, input.value);
+    lugar.innerHTML = hallados.length ? `<table class="sugerencias"><tbody>${hallados.map((c) => `<tr class="clic" data-cl="${esc(c.cliente_id)}"><td>${esc(c.nombre ?? "(sin nombre)")}</td>${conEstado && c.estado !== "activo" ? `<td>${est(c.estado)}</td>` : ""}</tr>`).join("")}</tbody></table>` : sinHallados ? sinHallados() : `<p class="pista">No hay ningún cliente con ese nombre.</p>`;
+    lugar.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => alElegir(tr.dataset.cl)));
+  };
+  input.addEventListener("input", pintar);
+  return pintar;
+}
 async function cajas() {
   const filas = await leer(sb.from("aggregates").select("aggregate_id,estado_json").eq("aggregate_tipo", "instrumento_tesoreria"));
   return filas.map((f) => ({ id: f.aggregate_id, nombre: f.estado_json?.nombre ?? "Caja" }));
@@ -399,7 +433,8 @@ async function vistaInicio() {
       <button id="i-cliente" class="secundario">Nuevo cliente</button>
       <button id="i-cobros" class="secundario">Cobros de hoy</button>
       <button id="i-mora" class="secundario">Ajustes de mora</button>
-      <button id="i-cobrado" class="secundario">Lo cobrado</button></p>
+      <button id="i-cobrado" class="secundario">Lo cobrado</button>
+      <button id="i-gastos" class="secundario">Gastos</button></p>
     <section class="inicio-bloque" id="i-aprobar"><h3>Esperan tu aprobación${porAprobar.length ? ` (${porAprobar.length})` : ""}</h3>
       ${porAprobar.length ? listaInicio(porAprobar, clientes, (p) => p.monto_solicitado) : '<p class="pista">No hay solicitudes esperando.</p>'}</section>
     <section class="inicio-bloque" id="i-entregar"><h3>Aprobados, falta entregar${porEntregar.length ? ` (${porEntregar.length})` : ""}</h3>
@@ -427,6 +462,10 @@ async function vistaInicio() {
   $("#i-cobrado").addEventListener("click", () => {
     marcarMenu("inicio");
     vistaLoCobrado().catch((err) => aviso(err.message, "error"));
+  });
+  $("#i-gastos").addEventListener("click", () => {
+    marcarMenu("inicio");
+    vistaGastos().catch((err) => aviso(err.message, "error"));
   });
   $("#i-cliente").addEventListener("click", () => {
     marcarMenu("clientes");
@@ -647,7 +686,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         </div>
         <div class="fila">
           <label>Sale de <select name="caja" required>${opcionesCaja}</select></label>
-          <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option></select></label>
+          <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option><option value="deposito">Depósito</option><option value="giro">Giro</option></select></label>
         </div>
         <div id="resumen-entrega"></div>
         <div><button type="submit">Entregar ${fmt(p.monto_aprobado)}</button></div></form>`;
@@ -701,7 +740,7 @@ async function vistaPrestamo(pr, opciones = {}) {
           ["Tasa mensual resultante", pct(s.tasa_mensual), plazo.tasaAlta ? "ambar" : void 0],
           ["Primer pago", fecha(s.vencimientos[0]), plazo.pronto ? "ambar" : void 0],
           ["Último pago", fecha(s.vencimientos[s.vencimientos.length - 1])],
-          ["Sale de", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${d.metodo_entrega}`],
+          ["Sale de", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${formaEntrega(d.metodo_entrega)}`],
           ...ultEntrega.filas
         ],
         confirmar: "Entregar"
@@ -721,7 +760,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         <div class="fila">
           <label>Tasa mensual (%) <input name="tasa" inputmode="decimal" required value="${cond ? esc(textoTasa(tasaAprobada)) : ""}"></label>
           <label>Frecuencia <select name="frecuencia">${["mensual", "quincenal", "semanal"].map((f) => `<option${cond?.frecuencia === f ? " selected" : ""}>${f}</option>`).join("")}</select></label>
-          <label>Entrega <select name="metodo"><option>efectivo</option><option>transferencia</option></select></label>
+          <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option><option value="deposito">Depósito</option><option value="giro">Giro</option></select></label>
           <label>Comisión de envío <input name="comision" inputmode="numeric" value="0"></label>
         </div>
         <label data-cambio${cond ? " hidden" : ""}>Motivo del cambio (autorización del Administrador) <input name="aut_cambio" maxlength="300" autocomplete="off"></label>
@@ -794,7 +833,7 @@ async function vistaPrestamo(pr, opciones = {}) {
             ["Último pago", fecha(s.vencimientos[s.vencimientos.length - 1])]
           ] : [["Frecuencia", FRECUENCIA[d.frecuencia] ?? d.frecuencia]],
           ...d.comision_envio ? [["Comisión de envío", fmt(d.comision_envio)]] : [],
-          ["Sale de", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${d.metodo_entrega}`],
+          ["Sale de", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${formaEntrega(d.metodo_entrega)}`],
           ...ultEntrega.filas
         ],
         alertas,
@@ -1104,7 +1143,9 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.26";
+export const VERSION_APP = "0.29";
+const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
+const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
 const FRECUENCIA = { mensual: "Mensual", quincenal: "Quincenal", semanal: "Semanal" };
 const DIAS_PERIODO = { mensual: 30, quincenal: 15, semanal: 7 };
@@ -1301,30 +1342,21 @@ async function vistaSolicitud(clientePre = null) {
   contenido.innerHTML = `
     <p><button class="secundario" id="volver">← Préstamos</button></p>
     <h2>Nueva solicitud</h2>
-    <label>Nombre del cliente <input id="buscar" autocomplete="off" placeholder="Escribí parte del nombre"></label>
+    <label>Nombre del cliente <input id="buscar" autocomplete="off" placeholder="Escribí el nombre o el apellido"></label>
     <div id="encontrados"></div>
     <div id="sol-cuerpo"></div>`;
   $("#volver").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
   avisoPendiente(contenido, () => vistaSolicitud(clientePre));
-  const normal = (t) => String(t ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const buscar = $("#buscar");
-  const listar = () => {
-    const q = normal(buscar.value).trim();
-    const lugar = $("#encontrados");
-    if (q.length < 2) {
-      lugar.innerHTML = "";
-      return;
-    }
-    const partes = q.split(/\s+/);
-    const hallados = activos.filter((c) => partes.every((x) => normal(c.nombre).includes(x))).slice(0, 8);
-    lugar.innerHTML = hallados.length ? `<table><tbody>${hallados.map((c) => `<tr class="clic" data-cl="${c.cliente_id}"><td>${esc(c.nombre ?? "(sin nombre)")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">No hay ningún cliente con ese nombre.</p><p><button type="button" class="secundario" id="alta">Dar de alta al cliente</button></p>`;
-    lugar.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => elegir(tr.dataset.cl)));
-    $("#alta")?.addEventListener("click", () => {
+  buscadorClientes(buscar, $("#encontrados"), activos, (cl) => elegir(cl), {
+    sinHallados: () => `<p class="pista">No hay ningún cliente con ese nombre.</p><p><button type="button" class="secundario" id="alta">Dar de alta al cliente</button></p>`
+  });
+  $("#encontrados").addEventListener("click", (e) => {
+    if (e.target.closest("#alta")) {
       marcarMenu("clientes");
       vistaAltaCliente().catch((err) => aviso(err.message, "error"));
-    });
-  };
-  buscar.addEventListener("input", listar);
+    }
+  });
   const elegir = (cl) => {
     buscar.value = clientes.get(cl)?.nombre ?? "";
     $("#encontrados").innerHTML = "";
@@ -1546,7 +1578,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       <p class="pista" data-solo="frances" hidden>En el sistema francés las cuotas vencen cada 30, 15 o 7 días desde la entrega.</p>
       <div class="fila">
         <label>Sale de <select name="caja" required>${listaCajas.map((c) => `<option value="${c.id}">${esc(c.nombre)}</option>`).join("")}</select></label>
-        <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option></select></label>
+        <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option><option value="deposito">Depósito</option><option value="giro">Giro</option></select></label>
       </div>
       ${sol ? sol.en_domicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: para aprobar hace falta la visita al domicilio.</p>` : "" : `<fieldset class="opciones" id="c-solicitud"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
         <label><span><input type="radio" name="domicilio" value="si"> Sí, en su casa</span></label>
@@ -1820,7 +1852,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
           [p.p_modo === "manual" ? "Tasa mensual resultante" : "Tasa mensual", pct(s.tasa_mensual), plazo.tasaAlta ? "ambar" : void 0],
           ["Primer pago", fecha(venc[0]), plazo.pronto ? "ambar" : void 0],
           ["Último pago", fecha(venc[venc.length - 1])],
-          ...hasta === 3 ? [["Sale de", `${cajaNombre}, ${fd.get("metodo")}`]] : [],
+          ...hasta === 3 ? [["Sale de", `${cajaNombre}, ${formaEntrega(fd.get("metodo"))}`]] : [],
           ["Solicitud tomada en el domicilio", enDomicilio() === null ? "Sin dato" : enDomicilio() ? "Sí" : "No", enDomicilio() === false ? "ambar" : void 0],
           ...ctrl.filas,
           ...m ? [
@@ -1877,11 +1909,15 @@ async function vistaClientes() {
     <h2>Clientes</h2>
     <p class="botones"><button id="nuevo-cliente">Nuevo cliente</button></p>
     ${clientes.length === 0 ? "<p>Todavía no hay clientes.</p>" : `
+    <label>Buscar cliente <input id="buscar-cliente" autocomplete="off" placeholder="Escribí el nombre o el apellido"></label>
+    <div id="sugeridos"></div>
     <table><thead><tr><th>Nombre</th><th>Estado</th></tr></thead><tbody>
     ${clientes.map((c) => `<tr class="clic" data-cl="${esc(c.cliente_id)}"><td>${esc(c.nombre ?? "(sin nombre)")}${sinFicha(c.cliente_id) ? ` <span class="estado e-solicitado">ficha incompleta</span>` : ""}${conCarpeta.has(c.cliente_id) ? "" : ` <span class="estado e-solicitado">sin carpeta</span>`}</td><td>${est(c.estado)}</td></tr>`).join("")}
     </tbody></table>`}`;
   $("#nuevo-cliente").addEventListener("click", () => vistaAltaCliente().catch((err) => aviso(err.message, "error")));
   contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaFicha(tr.dataset.cl).catch((err) => aviso(err.message, "error"))));
+  const caja = $("#buscar-cliente");
+  if (caja) buscadorClientes(caja, $("#sugeridos"), clientes, (cl) => vistaFicha(cl).catch((err) => aviso(err.message, "error")), { conEstado: true });
 }
 const CANALES = [
   ["RECOMENDACION_CLIENTE_BUEN_HISTORIAL", "Recomendado por un cliente con buen historial"],
@@ -2346,6 +2382,101 @@ async function vistaLoCobrado(clave = "mes") {
     aviso("");
     vistaLoCobrado(b.dataset.p).catch((err) => aviso(err.message, "error"));
   }));
+}
+const PISTAS_CUENTA = {
+  "5.2.13": "Nafta, peajes, pasajes y traslados del negocio.",
+  "5.2.08": "Viáticos y comunicaciones para cobrar.",
+  "5.2.10": "Lo que no entra en otra cuenta. Describilo con 10 letras como mínimo."
+};
+const montoDe = (t) => {
+  const limpio = String(t ?? "").trim().replace(/[.\s]/g, "");
+  if (!/^\d{1,14}$/.test(limpio) || Number(limpio) <= 0) throw new Error("Monto: escribí un número entero mayor que cero, sin comas.");
+  if (Number(limpio) > 1e13) throw new Error("Monto: hasta 10.000.000.000.000.");
+  return Number(limpio);
+};
+async function vistaGastos(clave = "mes") {
+  const { desde, hasta } = rangoPeriodo(clave);
+  const [g, lista] = await Promise.all([leer(sb.rpc("gastos_periodo", { p_desde: desde, p_hasta: hasta })), cajas()]);
+  const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
+  const cajaDe = new Map(lista.map((c, i) => [c.id, { ...c, saldo: saldos[i] }]));
+  const cuentas = Array.isArray(g.cuentas) ? g.cuentas : [];
+  const nombreCuenta = new Map(cuentas.map((c) => [c.cuenta, c.nombre]));
+  const hoy = g.hoy ?? hoyLocal();
+  const titulo = clave === "todo" ? `Hasta el ${fechaCorta(hasta)}` : desde === hasta ? `El ${fechaCorta(hasta)}` : `Del ${fechaCorta(desde)} al ${fechaCorta(hasta)}`;
+  const porCuenta = Array.isArray(g.por_cuenta) ? g.por_cuenta : [];
+  const movs = Array.isArray(g.lista) ? g.lista : [];
+  contenido.innerHTML = `<h2>Gastos</h2>
+    ${g.puede_registrar ? `<form id="f-gasto" class="formulario">
+      <label>Sale de<select name="caja" required>${lista.map((c, i) => `<option value="${esc(c.id)}">${esc(c.nombre)} (hay ${fmt(saldos[i])})</option>`).join("")}</select></label>
+      <label>Cuenta<select name="cuenta" required><option value="">Elegí la cuenta</option>
+        ${cuentas.map((c) => `<option value="${esc(c.cuenta)}">${esc(c.nombre)}</option>`).join("")}</select></label>
+      <p class="pista" id="g-pista-cuenta"></p>
+      <label>Monto<input name="monto" inputmode="numeric" required autocomplete="off"></label>
+      <label>En qué se gastó<input name="descripcion" required maxlength="300" placeholder="por ejemplo: nafta de la moto para cobrar"></label>
+      ${g.puede_fecha_anterior ? `<label>Fecha (hasta 7 días atrás)<input name="fecha" type="date" value="${esc(hoy)}" max="${esc(hoy)}" min="${esc(g.fecha_minima ?? "")}"></label>
+      <label id="g-motivo-fecha" hidden>Por qué se carga tarde<input name="motivo_fecha" maxlength="300"></label>` : ""}
+      <p class="botones"><button type="submit">Registrar el gasto</button></p></form>` : `<p class="pista" id="g-solo">Los gastos los registran solo el Administrador y el Supervisor.</p>`}
+    <h3>Lo gastado</h3>
+    <p class="botones" id="g-periodos">${PERIODOS.map(([k, t]) => `<button data-p="${k}" class="${k === clave ? "" : "secundario"}">${t}</button>`).join("")}</p>
+    <p class="pista" id="g-rango">${esc(titulo)}</p>
+    <div class="datos" id="g-totales"><span>Total</span><span id="g-total">${fmt(g.total ?? 0)}</span>
+      ${porCuenta.map((c) => `<span>${esc(c.nombre)}</span><span>${fmt(c.monto)}</span>`).join("")}</div>
+    ${movs.length ? `<table id="g-lista"><thead><tr><th>Fecha</th><th>Cuenta</th><th>En qué</th><th>Caja</th><th class="n">Monto</th><th>Quién</th></tr></thead><tbody>
+      ${movs.map((m) => `<tr${m.corregido ? ' class="t-gris"' : ""}><td>${esc(fechaCorta(m.fecha))}</td><td>${esc(m.nombre_cuenta)}</td>
+        <td>${esc(m.descripcion ?? "")}${m.es_correccion ? " (corrección)" : m.corregido ? " (corregido)" : ""}${m.motivo_fecha ? `<br><span class="pista">Cargado tarde: ${esc(m.motivo_fecha)}</span>` : ""}</td>
+        <td>${esc(m.caja ?? "-")}</td><td class="n">${fmt(m.monto)}</td><td>${esc(m.quien ?? "-")}</td></tr>`).join("")}</tbody></table>
+      ${Number(g.movimientos ?? 0) > movs.length ? `<p class="pista">Se muestran los ${movs.length} más nuevos de ${fmt(g.movimientos)}.</p>` : ""}` : `<p class="pista" id="g-vacio">No hubo gastos en este período.</p>`}
+    <p class="pista">Un gasto mal cargado no se borra: lo corrige el Administrador con un movimiento contrario.</p>`;
+  contenido.querySelectorAll("#g-periodos button").forEach((b) => b.addEventListener("click", () => {
+    aviso("");
+    vistaGastos(b.dataset.p).catch((err) => aviso(err.message, "error"));
+  }));
+  const form = $("#f-gasto");
+  if (!form) return;
+  const selCuenta = form.querySelector('select[name="cuenta"]');
+  selCuenta.addEventListener("change", () => {
+    $("#g-pista-cuenta").textContent = PISTAS_CUENTA[selCuenta.value] ?? "";
+  });
+  const inFecha = form.querySelector('input[name="fecha"]');
+  const motivoFecha = $("#g-motivo-fecha");
+  if (inFecha) inFecha.addEventListener("change", () => {
+    const tarde = inFecha.value && diasEntre(inFecha.value, hoy) > 3;
+    motivoFecha.hidden = !tarde;
+    motivoFecha.querySelector("input").required = tarde;
+  });
+  formulario(form, "gasto_registrar", (fd) => {
+    const cuenta = String(fd.get("cuenta") ?? "");
+    if (!cuenta) throw new Error("Elegí en qué cuenta va el gasto.");
+    const descripcion = String(fd.get("descripcion") ?? "").trim();
+    if (!descripcion) throw new Error("Escribí en qué se gastó.");
+    if (cuenta === "5.2.10" && descripcion.length < 10) throw new Error("En Gastos varios, describí el gasto con 10 letras como mínimo.");
+    const d = { instrumento_id: String(fd.get("caja") ?? ""), cuenta, monto: montoDe(fd.get("monto")), descripcion };
+    const fecha2 = String(fd.get("fecha") ?? "");
+    if (fecha2 && fecha2 !== hoy) {
+      if (fecha2 > hoy) throw new Error("La fecha del gasto no puede ser futura.");
+      d.fecha = fecha2;
+      if (diasEntre(fecha2, hoy) > 3) {
+        const mf = String(fd.get("motivo_fecha") ?? "").trim();
+        if (mf.length < 10) throw new Error("El gasto es de más de 3 días atrás: escribí por qué se carga tarde (10 letras como mínimo).");
+        d.motivo_fecha = mf;
+      }
+    }
+    return d;
+  }, () => vistaGastos(clave), (d) => {
+    const c = cajaDe.get(d.instrumento_id);
+    const queda = (c?.saldo ?? 0) - d.monto;
+    const filas = [
+      ["Cuenta", nombreCuenta.get(d.cuenta) ?? d.cuenta],
+      ["Monto", fmt(d.monto)],
+      ["Sale de", c?.nombre ?? "Caja"],
+      ["Queda en la caja", fmt(queda), queda < 0 ? "rojo" : void 0],
+      ["En qué se gastó", d.descripcion]
+    ];
+    if (d.fecha) filas.push(["Fecha", fechaCorta(d.fecha), "ambar"]);
+    if (d.motivo_fecha) filas.push(["Por qué tarde", d.motivo_fecha]);
+    const alertas = queda < 0 ? [["En esa caja no alcanza: la base no lo va a dejar pasar.", "rojo"]] : [];
+    return revisarAntes({ titulo: "Revisá el gasto", filas, alertas, confirmar: "Registrar el gasto" });
+  });
 }
 async function vistaCaja() {
   const lista = await cajas();
