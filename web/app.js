@@ -102,7 +102,7 @@ let PARAM = {
   max_cuotas: 6,
   dias_aprobacion: 30,
   dias_evaluacion: 15,
-  meses_revision: 12,
+  meses_revision: 6,
   edad_minima: 18,
   antig_dependiente_meses: 3,
   antig_independiente_meses: 6
@@ -1143,7 +1143,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.29";
+export const VERSION_APP = "0.30";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -1900,9 +1900,10 @@ async function vistaClientes() {
   const [clientes, fichas, carpetas] = await Promise.all([
     nombresClientes().then((m) => [...m.values()]),
     leer(sb.from("vista_ficha_contacto").select("cliente_id,ficha_completa")),
-    leer(sb.from("vista_ficha_carpeta").select("cliente_id"))
+    leer(sb.from("vista_ficha_carpeta").select("cliente_id,numero_carpeta"))
   ]);
   const conCarpeta = new Set(carpetas.map((x) => x.cliente_id));
+  const sinMes = new Set(carpetas.filter((x) => !esDivisionMes(x.numero_carpeta)).map((x) => x.cliente_id));
   const incompleta = new Set(fichas.filter((x) => !x.ficha_completa).map((x) => x.cliente_id));
   const sinFicha = (id) => incompleta.has(id) || !fichas.some((x) => x.cliente_id === id);
   contenido.innerHTML = `
@@ -1912,7 +1913,7 @@ async function vistaClientes() {
     <label>Buscar cliente <input id="buscar-cliente" autocomplete="off" placeholder="Escribí el nombre o el apellido"></label>
     <div id="sugeridos"></div>
     <table><thead><tr><th>Nombre</th><th>Estado</th></tr></thead><tbody>
-    ${clientes.map((c) => `<tr class="clic" data-cl="${esc(c.cliente_id)}"><td>${esc(c.nombre ?? "(sin nombre)")}${sinFicha(c.cliente_id) ? ` <span class="estado e-solicitado">ficha incompleta</span>` : ""}${conCarpeta.has(c.cliente_id) ? "" : ` <span class="estado e-solicitado">sin carpeta</span>`}</td><td>${est(c.estado)}</td></tr>`).join("")}
+    ${clientes.map((c) => `<tr class="clic" data-cl="${esc(c.cliente_id)}"><td>${esc(c.nombre ?? "(sin nombre)")}${sinFicha(c.cliente_id) ? ` <span class="estado e-solicitado">ficha incompleta</span>` : ""}${conCarpeta.has(c.cliente_id) ? sinMes.has(c.cliente_id) ? ` <span class="estado e-solicitado">falta año y mes</span>` : "" : ` <span class="estado e-solicitado">sin carpeta</span>`}</td><td>${est(c.estado)}</td></tr>`).join("")}
     </tbody></table>`}`;
   $("#nuevo-cliente").addEventListener("click", () => vistaAltaCliente().catch((err) => aviso(err.message, "error")));
   contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaFicha(tr.dataset.cl).catch((err) => aviso(err.message, "error"))));
@@ -2049,7 +2050,7 @@ async function vistaAltaCliente() {
     <p><button class="secundario" id="volver">← Clientes</button></p>
     <h2>Nuevo cliente</h2>
     <form id="f-cliente">${formularioFicha({ tipo_documento: "CI" }, false)}
-      ${camposCarpeta("")}
+      ${camposCarpeta("alta")}
       <div><button type="submit">Registrar cliente</button></div></form>`;
   const form = $("#f-cliente");
   $("#volver").addEventListener("click", () => vistaClientes().catch((err) => aviso(err.message, "error")));
@@ -2061,44 +2062,66 @@ async function vistaAltaCliente() {
   }, (resultado) => vistaFicha(nuevoId, resultado));
   form.querySelector("[name=primer_nombre]").focus();
 }
-const CARPETA_RE = /^[A-Z0-9][A-Z0-9-]{0,19}$/;
-function camposCarpeta(numero, conMotivo = false) {
+const MESES_NOMBRE = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+const esDivisionMes = (n) => /^[0-9]{4}-(0[1-9]|1[0-2])$/.test(String(n ?? ""));
+function textoCarpeta(n) {
+  return esDivisionMes(n) ? `Bibliorato ${n.slice(0, 4)}, ${MESES_NOMBRE[Number(n.slice(5, 7)) - 1]}` : `Carpeta ${n} (de antes del bibliorato por mes)`;
+}
+function camposCarpeta(modo = "alta") {
+  const hoy = hoyNegocio();
+  const anio = Number(hoy.slice(0, 4)), mes = Number(hoy.slice(5, 7));
+  const motivo = { renovar: "Renovación de documentos", pasar: "Paso al bibliorato por año y mes" }[modo] ?? "";
+  const conMotivo = ["renovar", "corregir", "pasar"].includes(modo);
   return `<fieldset><legend>Cédula en papel <span class="obligatorio">*</span></legend>
-    <label>Número de carpeta <input name="carpeta_numero" maxlength="20" autocomplete="off" value="${esc(numero ?? "")}"
-      placeholder="Ej. 12 o A-07"></label>
-    <label><span><input type="checkbox" name="cedula_vista"> Vi la cédula original en persona y guardé la copia (frente y dorso) en esta carpeta</span></label>
-    ${conMotivo ? `<label>Motivo del cambio <input name="carpeta_motivo" maxlength="300" placeholder="10 caracteres o más"></label>` : ""}
-    <p class="pista">La copia no se sube a la app: queda en la carpeta, bajo llave.</p></fieldset>`;
+    <div class="fila"><label>Bibliorato del año <input type="number" name="carpeta_anio" min="2000" max="${anio}" step="1" inputmode="numeric" value="${anio}"></label>
+    <label>División del mes <select name="carpeta_mes">${MESES_NOMBRE.map((t, k) => `<option value="${k + 1}"${k + 1 === mes ? " selected" : ""}>${t}</option>`).join("")}</select></label></div>
+    <label><span><input type="checkbox" name="cedula_vista"> Vi la cédula original en persona y guardé la copia (frente y dorso) en el bibliorato de ese mes</span></label>
+    ${conMotivo ? `<label>Motivo <input name="carpeta_motivo" maxlength="300" placeholder="10 caracteres o más" value="${esc(motivo)}"></label>` : ""}
+    <p class="pista">${modo === "corregir" ? "Usalo si la copia quedó en otro mes del que figura." : "Va el mes de hoy salvo que la copia esté en otro mes (por ejemplo, un cliente de antes)."} La copia no se sube a la app: queda en el bibliorato, bajo llave.</p></fieldset>`;
 }
 function datosCarpeta(fd) {
-  const numero = String(fd.get("carpeta_numero") ?? "").trim().toUpperCase();
-  if (!numero) throw new Error("Falta el número de la carpeta en papel donde guardaste la copia de la cédula.");
-  if (!CARPETA_RE.test(numero)) throw new Error("Número de carpeta: letras, números y guion, hasta 20 (por ejemplo 12 o A-07).");
-  if (fd.get("cedula_vista") !== "on") throw new Error("Falta marcar que viste la cédula original en persona y guardaste la copia en la carpeta.");
+  const anio = Number(String(fd.get("carpeta_anio") ?? "").trim());
+  const mes = Number(fd.get("carpeta_mes"));
+  if (!Number.isInteger(anio) || String(anio).length !== 4) throw new Error("Falta el año del bibliorato donde guardaste la copia de la cédula (por ejemplo 2026).");
+  if (anio < 2e3) throw new Error("El año del bibliorato tiene que ser 2000 o posterior.");
+  if (!Number.isInteger(mes) || mes < 1 || mes > 12) throw new Error("Elegí el mes del bibliorato.");
+  const numero = `${anio}-${String(mes).padStart(2, "0")}`;
+  if (numero > hoyNegocio().slice(0, 7)) throw new Error("El mes del bibliorato no puede ser posterior al mes de hoy.");
+  if (fd.get("cedula_vista") !== "on") throw new Error("Falta marcar que viste la cédula original en persona y guardaste la copia en el bibliorato.");
   return { numero, cedula_vista: true };
 }
 function seccionCarpeta(cl, k) {
   const lugar = $("#carpeta");
   if (!lugar) return;
   const ver = () => {
-    lugar.innerHTML = k ? `<div class="datos"><span>Carpeta</span><span>${esc(k.numero_carpeta)}</span>
+    if (!k) {
+      lugar.innerHTML = `<p class="alerta a-ambar">Falta el bibliorato de la copia de la cédula. Sin él no se puede cargar una solicitud.</p>
+         <p><button type="button" class="secundario" data-modo="registrar">Registrar bibliorato</button></p>`;
+    } else if (!esDivisionMes(k.numero_carpeta)) {
+      lugar.innerHTML = `<div class="datos"><span>Dónde está la copia</span><span>${esc(textoCarpeta(k.numero_carpeta))}</span></div>
+         <p class="alerta a-ambar">Falta el año y el mes del bibliorato donde está ahora la copia.</p>
+         <p><button type="button" class="secundario" data-modo="pasar">Cargar año y mes</button></p>`;
+    } else {
+      lugar.innerHTML = `<div class="datos"><span>Dónde está la copia</span><span>${esc(textoCarpeta(k.numero_carpeta))}</span>
            <span>Cédula vista en persona</span><span>${fecha(k.fecha_hecho)}${k.carpeta_version > 1 ? ` (cambio ${k.carpeta_version - 1})` : ""}</span></div>
-         <p><button type="button" class="secundario" id="carpeta-cambiar">Cambiar carpeta</button></p>` : `<p class="alerta a-ambar">Falta la carpeta en papel de la cédula. Sin ella no se puede cargar una solicitud.</p>
-         <p><button type="button" class="secundario" id="carpeta-cambiar">Registrar carpeta</button></p>`;
-    $("#carpeta-cambiar").addEventListener("click", editar);
+         <p class="pista">Cada 6 meses: copia nueva en el mes de hoy con "Renovar documentos", y en Datos para prestar marcá lo que revisaste con el cliente (identidad, domicilio, trabajo o negocio).</p>
+         <p class="botones"><button type="button" class="secundario" data-modo="renovar">Renovar documentos</button> <button type="button" class="secundario" data-modo="corregir">Corregir el mes</button></p>`;
+    }
+    lugar.querySelectorAll("button[data-modo]").forEach((b) => b.addEventListener("click", () => editar(b.dataset.modo)));
   };
-  const editar = () => {
-    lugar.innerHTML = `<form id="f-carpeta">${camposCarpeta("", !!k)}
-      <p class="botones"><button type="submit">Guardar carpeta</button> <button type="button" class="secundario" id="carpeta-cancelar">Cancelar</button></p></form>`;
+  const editar = (modo) => {
+    lugar.innerHTML = `<form id="f-carpeta">${camposCarpeta(modo)}
+      <p class="botones"><button type="submit">Guardar</button> <button type="button" class="secundario" id="carpeta-cancelar">Cancelar</button></p></form>`;
     $("#carpeta-cancelar").addEventListener("click", ver);
     formulario($("#f-carpeta"), "ficha_carpeta_guardar", (fd) => {
       const c = datosCarpeta(fd);
       const motivo = String(fd.get("carpeta_motivo") ?? "").trim();
-      if (k && motivo.length < 10) throw new Error("Cambiar la carpeta necesita un motivo de 10 caracteres o más.");
+      if (k && c.numero === k.numero_carpeta) throw new Error(`La copia ya figura en ese mes (${textoCarpeta(c.numero)}).`);
+      if (k && motivo.length < 10) throw new Error("El cambio necesita un motivo de 10 caracteres o más.");
       return { cliente_id: cl, numero: c.numero, cedula_vista: true, ...k ? { motivo } : {} };
     }, async (r) => {
       await vistaFicha(cl);
-      aviso(r?.cambio === false ? "Esa carpeta ya estaba registrada." : "Carpeta guardada.");
+      aviso(r?.cambio === false ? "Ese mes ya estaba registrado." : "Guardado.");
     });
   };
   ver();
@@ -2172,9 +2195,18 @@ async function datosParaPrestar(cl) {
         <span>Revisado</span><span>identidad ${fecha(d.revisado_identidad)}, domicilio ${fecha(d.revisado_domicilio)}, trabajo o negocio ${fecha(d.revisado_actividad)}</span>
       </div>
       ${s.map((x) => `<p class="alerta a-${COLOR_SITUACION[x.tipo]}">${esc(x.texto)}</p>`).join("")}
+      ${avisoRenovacion(d)}
       <p><button type="button" class="secundario" id="otorg-editar">Actualizar o revisar</button></p>`;
   };
   mostrarForm(!d);
+}
+function avisoRenovacion(d) {
+  const rev = [d.revisado_identidad, d.revisado_domicilio, d.revisado_actividad].map((x) => String(x).slice(0, 10)).sort()[0];
+  if (!rev || !/^\d{4}-\d{2}-\d{2}$/.test(rev)) return "";
+  const hoy = hoyNegocio();
+  const vence = sumarMeses(rev, PARAM.meses_revision);
+  if (vence <= hoy || vence > sumarDias(hoy, 15)) return "";
+  return `<p class="alerta a-ambar">Toca renovar los documentos: la revisión vence el ${fecha(vence)} (cada ${PARAM.meses_revision} meses). Guardá la copia nueva de la cédula y revisá con el cliente identidad, domicilio y trabajo o negocio.</p>`;
 }
 async function vistaFicha(cl, guardado) {
   const [[cliente], [ficha], [res], prestamos, pagos, historial, [carpeta]] = await Promise.all([
@@ -2226,7 +2258,7 @@ async function vistaFicha(cl, guardado) {
     <div id="edicion" hidden></div>
     <h3>Datos para prestar</h3>
     <div id="otorg"><p class="pista">Leyendo…</p></div>
-    <h3>Cédula en papel</h3>
+    <h3>Cédula en el bibliorato</h3>
     <div id="carpeta"></div>
     <h3>Préstamos</h3>
     ${prestamos.length === 0 ? "<p>Sin préstamos.</p>" : `
