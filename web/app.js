@@ -32,12 +32,15 @@ async function comando(operacion, command_id, datos, opciones = {}) {
   }
   if (!r.ok || !cuerpo.ok) {
     const det = cuerpo.detalle ? ` (${cuerpo.detalle})` : "";
-    throw new Error(`${cuerpo.mensaje ?? "No se pudo completar la operacion."}${det}`);
+    const err = new Error(`${cuerpo.mensaje ?? "No se pudo completar la operacion."}${det}`);
+    err.status = r.status;
+    throw err;
   }
   return cuerpo.resultado;
 }
 function formulario(form, operacion, armarDatos, alTerminar, revisar) {
   let cmd = crypto.randomUUID();
+  atarFormaCuenta(form);
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const boton = form.querySelector("button[type=submit]");
@@ -395,9 +398,48 @@ function buscadorClientes(input, lugar, lista, alElegir, { sinHallados, conEstad
   input.addEventListener("input", pintar);
   return pintar;
 }
+let CUENTAS = [];
+const FORMAS = [["efectivo", "Efectivo"], ["transferencia", "Transferencia"], ["deposito", "Depósito"], ["giro", "Giro"]];
+const TIPO_CUENTA = { caja: "Caja", banco: "Banco", billetera: "Billetera" };
 async function cajas() {
-  const filas = await leer(sb.from("aggregates").select("aggregate_id,estado_json").eq("aggregate_tipo", "instrumento_tesoreria"));
-  return filas.map((f) => ({ id: f.aggregate_id, nombre: f.estado_json?.nombre ?? "Caja" }));
+  const filas = await leer(sb.rpc("cuentas_negocio"));
+  CUENTAS = filas.map((f) => ({
+    id: f.instrumento_id,
+    nombre: f.nombre ?? "Cuenta",
+    tipo: f.tipo,
+    entidad: f.entidad,
+    activa: f.activa,
+    saldo: Number(f.saldo ?? 0),
+    formas: f.formas ?? []
+  }));
+  return CUENTAS;
+}
+const selectForma = (nombre = "forma", valor = "efectivo") => `<select name="${nombre}">${FORMAS.map(([k, t]) => `<option value="${k}"${k === valor ? " selected" : ""}>${t}</option>`).join("")}</select>`;
+function atarFormaCuenta(form) {
+  const selC = form.querySelector('select[name="caja"]');
+  const selF = form.querySelector('select[name="forma"], select[name="metodo"]');
+  if (!selC || !selF || !CUENTAS.length) return;
+  const conSaldo = selC.dataset.saldo === "si";
+  let pista = form.querySelector(".pista-forma");
+  if (!pista) {
+    selC.closest("label")?.insertAdjacentHTML("afterend", `<p class="pista pista-forma"></p>`);
+    pista = form.querySelector(".pista-forma");
+  }
+  const pintar = () => {
+    const antes = selC.value;
+    const sirven = CUENTAS.filter((c) => c.activa && c.formas.includes(selF.value));
+    selC.innerHTML = sirven.length ? sirven.map((c) => `<option value="${esc(c.id)}">${esc(c.nombre)}${conSaldo ? ` (hay ${fmt(c.saldo)})` : ""}</option>`).join("") : `<option value="">Ninguna cuenta admite ${esc(FORMAS.find(([k]) => k === selF.value)?.[1].toLowerCase() ?? "esa forma")}</option>`;
+    const otras = FORMAS.filter(([k]) => CUENTAS.some((c) => c.activa && c.formas.includes(k))).map(([, t]) => t.toLowerCase());
+    selC.dataset.vacia = sirven.length ? "" : "si";
+    if (sirven.some((c) => c.id === antes)) selC.value = antes;
+    const sinTipo = CUENTAS.filter((c) => c.activa && !c.tipo);
+    const textos = [];
+    if (!sirven.length && otras.length) textos.push(`Con tus cuentas se puede usar: ${otras.join(", ")}.`);
+    if (sinTipo.length) textos.push(`Sin tipo, no se pueden usar: ${sinTipo.map((c) => c.nombre).join(", ")}. El Administrador lo pone en Cuentas.`);
+    if (pista) pista.textContent = textos.join(" ");
+  };
+  selF.addEventListener("change", pintar);
+  pintar();
 }
 async function saldoCaja(id) {
   const filas = await leer(sb.from("asiento_lineas").select("debe,haber").eq("cuenta", "1.1.01").eq("instrumento_id", id));
@@ -900,6 +942,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         </div>
         ${atraso && c.modo === "frances" && Number(c.mora) > 0 ? `<p class="pista">Con mora, este cobro lo registra un Supervisor o el Administrador. La mora se cobra entera o se exonera una parte con motivo.</p>` : ""}
         ${atraso && c.modo === "manual" && Number(c.mora) > 0 ? `<p class="pista">El pago cubre primero lo vencido, después la mora y después el resto. Lo que falte de mora queda pendiente.</p>` : ""}` : `<p class="alerta a-ambar">No se pudo leer lo que toca pagar hoy. La base controla igual al registrar.</p>`}
+        <label>Forma de pago ${selectForma()}</label>
         <label>Entra a <select name="caja" required>${opcionesCaja}</select></label>
         <label>Importe que entrega el cliente <input name="importe" inputmode="numeric" value="${sugerido || ""}" required></label>
         ${c && Number(c.mora) > 0 ? `<details><summary>Exonerar mora (Supervisor hasta la mitad; más, el Administrador)</summary>
@@ -928,6 +971,7 @@ async function vistaPrestamo(pr, opciones = {}) {
       return {
         prestamo_id: pr,
         instrumento_id: fd.get("caja"),
+        forma: fd.get("forma"),
         importe: entero(fd.get("importe")),
         ...exonerada ? { mora_exonerada: exonerada, motivo_exoneracion: motivo } : {},
         ...excusa ? { excusa, ...detalle ? { excusa_detalle: detalle } : {} } : {}
@@ -947,7 +991,7 @@ async function vistaPrestamo(pr, opciones = {}) {
       const filas = [
         ["Cliente", nombre],
         ["Importe", fmt(d.importe)],
-        ["Entra a", listaCajas.find((x) => x.id === d.instrumento_id)?.nombre ?? "Caja"]
+        ["Entra a", `${listaCajas.find((x) => x.id === d.instrumento_id)?.nombre ?? "Caja"}, ${formaEntrega(d.forma)}`]
       ];
       const alertas = [];
       if (c && atraso) filas.push(["Mora de hoy", c.en_gracia ? "0 (en gracia)" : fmt(c.mora)]);
@@ -969,6 +1013,7 @@ async function vistaPrestamo(pr, opciones = {}) {
     });
     $("#f-pago").insertAdjacentHTML("afterend", `<h3>Gestiones de cobro</h3><div id="gestiones"><p class="pista">Leyendo…</p></div>`);
     cargarGestiones(pr);
+    agregarDevolverPago(pr, recargar);
     if (opciones?.cobrar) $("#f-pago").scrollIntoView({ block: "start" });
   }
   if (p.estado === "aprobado") agregarCierreSinEntrega(acc, p, clientes.get(p.cliente_id)?.nombre ?? "(sin nombre)", recargar);
@@ -1191,7 +1236,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.37";
+export const VERSION_APP = "0.38";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -1949,6 +1994,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       boton.disabled = false;
     }
   };
+  atarFormaCuenta(form);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     seguir(3, form.querySelector("button[type=submit]"));
@@ -2760,7 +2806,8 @@ async function vistaGastos(clave = "mes") {
   const movs = Array.isArray(g.lista) ? g.lista : [];
   contenido.innerHTML = `<h2>Gastos</h2>
     ${g.puede_registrar ? `<form id="f-gasto" class="formulario">
-      <label>Sale de<select name="caja" required>${lista.map((c, i) => `<option value="${esc(c.id)}">${esc(c.nombre)} (hay ${fmt(saldos[i])})</option>`).join("")}</select></label>
+      <label>Forma de pago ${selectForma()}</label>
+      <label>Sale de<select name="caja" required data-saldo="si">${lista.map((c, i) => `<option value="${esc(c.id)}">${esc(c.nombre)} (hay ${fmt(saldos[i])})</option>`).join("")}</select></label>
       <label>Cuenta<select name="cuenta" required><option value="">Elegí la cuenta</option>
         ${cuentas.map((c) => `<option value="${esc(c.cuenta)}">${esc(c.nombre)}</option>`).join("")}</select></label>
       <p class="pista" id="g-pista-cuenta"></p>
@@ -2803,7 +2850,7 @@ async function vistaGastos(clave = "mes") {
     const descripcion = String(fd.get("descripcion") ?? "").trim();
     if (!descripcion) throw new Error("Escribí en qué se gastó.");
     if (cuenta === "5.2.10" && descripcion.length < 10) throw new Error("En Gastos varios, describí el gasto con 10 letras como mínimo.");
-    const d = { instrumento_id: String(fd.get("caja") ?? ""), cuenta, monto: montoDe(fd.get("monto")), descripcion };
+    const d = { instrumento_id: String(fd.get("caja") ?? ""), forma: String(fd.get("forma") ?? ""), cuenta, monto: montoDe(fd.get("monto")), descripcion };
     const fecha2 = String(fd.get("fecha") ?? "");
     if (fecha2 && fecha2 !== hoy) {
       if (fecha2 > hoy) throw new Error("La fecha del gasto no puede ser futura.");
@@ -2821,8 +2868,8 @@ async function vistaGastos(clave = "mes") {
     const filas = [
       ["Cuenta", nombreCuenta.get(d.cuenta) ?? d.cuenta],
       ["Monto", fmt(d.monto)],
-      ["Sale de", c?.nombre ?? "Caja"],
-      ["Queda en la caja", fmt(queda), queda < 0 ? "rojo" : void 0],
+      ["Sale de", `${c?.nombre ?? "Caja"}, ${formaEntrega(d.forma)}`],
+      ["Queda en la cuenta", fmt(queda), queda < 0 ? "rojo" : void 0],
       ["En qué se gastó", d.descripcion]
     ];
     if (d.fecha) filas.push(["Fecha", fechaCorta(d.fecha), "ambar"]);
@@ -2831,13 +2878,332 @@ async function vistaGastos(clave = "mes") {
     return revisarAntes({ titulo: "Revisá el gasto", filas, alertas, confirmar: "Registrar el gasto" });
   });
 }
+const SENTIDO_DUENO = {
+  "dueño_presta": "El dueño presta al negocio (entra)",
+  "negocio_devuelve": "El negocio le devuelve al dueño (sale)",
+  "dueño_toma": "El dueño saca plata (sale)"
+};
+const opcionesCuentas = (lista, conSaldo = true) => lista.filter((c) => c.activa && c.tipo).map((c) => `<option value="${esc(c.id)}">${esc(c.nombre)}${conSaldo ? ` (hay ${fmt(c.saldo)})` : ""}</option>`).join("");
 async function vistaCaja() {
-  const lista = await cajas();
-  const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
-  contenido.innerHTML = `<h2>Caja</h2>
-    <table><thead><tr><th>Instrumento</th><th class="n">Saldo</th></tr></thead><tbody>
-    ${lista.map((c, i) => `<tr><td>${esc(c.nombre)}</td><td class="n">${fmt(saldos[i])}</td></tr>`).join("")}
-    </tbody></table>`;
+  const [lista, per] = await Promise.all([cajas(), leer(sb.rpc("permisos_cuentas"))]);
+  const hoy = per?.hoy ?? hoyLocal();
+  const sinTipo = lista.filter((c) => !c.tipo);
+  const formasTxt = (c) => c.formas.map((f) => formaEntrega(f)).join(" o ");
+  contenido.innerHTML = `<h2>Cuentas</h2>
+    <table id="c-lista"><thead><tr><th>Cuenta</th><th>Tipo</th><th>Admite</th><th class="n">Saldo</th></tr></thead><tbody>
+    ${lista.map((c) => `<tr${c.activa ? "" : ' class="t-gris"'}><td>${esc(c.nombre)}${c.activa ? "" : " (dada de baja)"}</td>
+      <td>${c.tipo ? esc(TIPO_CUENTA[c.tipo] + (c.entidad ? `, ${c.entidad}` : "")) : '<span class="t-rojo">Sin tipo</span>'}</td>
+      <td>${esc(formasTxt(c) || "-")}</td><td class="n">${fmt(c.saldo)}</td></tr>`).join("")}
+    </tbody></table>
+    <p class="pista">Efectivo va solo en la caja; depósito solo en un banco; transferencia en un banco o una billetera; giro en la caja o una billetera.</p>
+    ${per?.alta && sinTipo.length ? `<form id="f-tipo" class="formulario"><strong>Poner el tipo a una cuenta que ya existía</strong>
+      <label>Cuenta <select name="cuenta">${sinTipo.map((c) => `<option value="${esc(c.id)}">${esc(c.nombre)}</option>`).join("")}</select></label>
+      <label>Tipo <select name="tipo"><option value="caja">Caja</option><option value="banco">Banco</option><option value="billetera">Billetera</option></select></label>
+      <label data-entidad hidden>Banco o empresa <input name="entidad" maxlength="60" placeholder="por ejemplo Itaú o Tigo Money"></label>
+      <p class="pista">El tipo se pone una sola vez: después no se cambia.</p>
+      <p class="botones"><button type="submit">Poner el tipo</button></p></form>` : ""}
+    ${per?.alta ? `<form id="f-cuenta" class="formulario"><strong>Nueva cuenta</strong>
+      <label>Nombre <input name="nombre" maxlength="60" required placeholder="por ejemplo Itaú cuenta corriente"></label>
+      <label>Tipo <select name="tipo"><option value="caja">Caja</option><option value="banco">Banco</option><option value="billetera">Billetera</option></select></label>
+      <label data-entidad hidden>Banco o empresa <input name="entidad" maxlength="60" placeholder="por ejemplo Itaú o Tigo Money"></label>
+      <p class="botones"><button type="submit">Dar de alta</button></p></form>` : ""}
+    ${per?.transferir ? `<form id="f-transf" class="formulario"><strong>Pasar plata entre cuentas</strong>
+      <label>Sale de <select name="origen">${opcionesCuentas(lista)}</select></label>
+      <label>Entra a <select name="destino">${opcionesCuentas(lista)}</select></label>
+      <label>Monto <input name="monto" inputmode="numeric" required autocomplete="off"></label>
+      ${per.fecha_anterior ? `<label>Fecha <input name="fecha" type="date" value="${esc(hoy)}" max="${esc(hoy)}"></label>
+      <label data-tarde hidden>Por qué se carga tarde <input name="motivo_fecha" maxlength="300"></label>` : ""}
+      <p class="pista">La forma sale de las dos cuentas: de la caja al banco es un depósito; del banco a la caja, efectivo; con una billetera y la caja, giro; entre bancos y billeteras, transferencia.</p>
+      <p class="botones"><button type="submit">Pasar la plata</button></p></form>` : ""}
+    ${per?.dueno ? `<form id="f-dueno" class="formulario"><strong>Movimientos del dueño</strong>
+      <label>Qué pasa <select name="sentido">${Object.entries(SENTIDO_DUENO).map(([k, t]) => `<option value="${esc(k)}">${esc(t)}</option>`).join("")}</select></label>
+      <label>Forma de pago ${selectForma()}</label>
+      <label>Cuenta <select name="caja" required data-saldo="si"></select></label>
+      <label>Monto <input name="monto" inputmode="numeric" required autocomplete="off"></label>
+      <label>Motivo <input name="motivo" maxlength="300" required></label>
+      <p class="botones"><button type="submit">Registrar</button></p></form>` : ""}
+    ${per?.capital ? `<form id="f-capital" class="formulario"><strong>Aporte o retiro de capital</strong>
+      <label>Qué pasa <select name="tipo_cap"><option value="capital_aporte">Aporte de capital (entra)</option><option value="capital_retiro">Retiro de capital (sale)</option></select></label>
+      <label>Forma de pago ${selectForma()}</label>
+      <label>Cuenta <select name="caja" required data-saldo="si"></select></label>
+      <label>Monto <input name="monto" inputmode="numeric" required autocomplete="off"></label>
+      <p class="pista">Con dos o más Administradores, el retiro queda pendiente hasta que otro lo confirme.</p>
+      <p class="botones"><button type="submit">Registrar</button></p></form>` : ""}
+    ${per?.banco ? `<h3>Préstamos del banco</h3><div id="c-banco"><p class="pista">Leyendo…</p></div>` : ""}
+    ${per?.movimientos ? `<h3>Movimientos de una cuenta</h3>
+      <form id="f-movs" class="formulario"><label>Cuenta <select name="cuenta">${lista.map((c) => `<option value="${esc(c.id)}">${esc(c.nombre)}</option>`).join("")}</select></label>
+      <div class="fila"><label>Desde <input name="desde" type="date" value="${esc(String(hoy).slice(0, 8))}01"></label>
+      <label>Hasta <input name="hasta" type="date" value="${esc(hoy)}"></label></div>
+      <p class="botones"><button type="submit" class="secundario">Ver</button></p></form><div id="c-movs"></div>
+      <div id="c-sinforma"></div>` : ""}`;
+  const recargar = () => vistaCaja().catch((err) => aviso(err.message, "error"));
+  contenido.querySelectorAll('select[name="tipo"]').forEach((sel) => {
+    const ent = sel.closest("form").querySelector("[data-entidad]");
+    const pintar = () => {
+      ent.hidden = sel.value === "caja";
+      ent.querySelector("input").required = sel.value !== "caja";
+    };
+    sel.addEventListener("change", pintar);
+    pintar();
+  });
+  const fTipo = $("#f-tipo");
+  if (fTipo) formulario(fTipo, "cuenta_tipo", (fd) => ({
+    instrumento_id: fd.get("cuenta"),
+    tipo: fd.get("tipo"),
+    ...fd.get("tipo") === "caja" ? {} : { entidad: String(fd.get("entidad") ?? "").trim() }
+  }), recargar, async (d) => revisarAntes({ titulo: "Revisá el tipo", filas: [
+    ["Cuenta", lista.find((c) => c.id === d.instrumento_id)?.nombre ?? ""],
+    ["Tipo", TIPO_CUENTA[d.tipo] + (d.entidad ? `, ${d.entidad}` : "")]
+  ], alertas: [["El tipo no se cambia después.", "ambar"]], confirmar: "Poner el tipo" }));
+  const fCuenta = $("#f-cuenta");
+  if (fCuenta) formulario(fCuenta, "cuenta_crear", (fd) => {
+    const nombre = String(fd.get("nombre") ?? "").trim();
+    if (nombre.length < 3) throw new Error("El nombre de la cuenta va de 3 a 60 letras.");
+    return {
+      instrumento_id: crypto.randomUUID(),
+      nombre,
+      tipo: fd.get("tipo"),
+      ...fd.get("tipo") === "caja" ? {} : { entidad: String(fd.get("entidad") ?? "").trim() }
+    };
+  }, recargar, async (d) => revisarAntes({
+    titulo: "Revisá la cuenta nueva",
+    filas: [
+      ["Nombre", d.nombre],
+      ["Tipo", TIPO_CUENTA[d.tipo] + (d.entidad ? `, ${d.entidad}` : "")],
+      ["Admite", (d.tipo === "caja" ? ["efectivo", "giro"] : d.tipo === "banco" ? ["transferencia", "deposito"] : ["transferencia", "giro"]).map(formaEntrega).join(" o ")]
+    ],
+    alertas: [["El tipo no se cambia después.", "ambar"]],
+    confirmar: "Dar de alta"
+  }));
+  const fTr = $("#f-transf");
+  if (fTr) {
+    const inF = fTr.querySelector('input[name="fecha"]'), tarde = fTr.querySelector("[data-tarde]");
+    if (inF) inF.addEventListener("change", () => {
+      const t = inF.value && diasEntre(inF.value, hoy) > 3;
+      tarde.hidden = !t;
+      tarde.querySelector("input").required = t;
+    });
+    formulario(fTr, "transferencia_registrar", (fd) => {
+      const d = { origen: fd.get("origen"), destino: fd.get("destino"), monto: montoDe(fd.get("monto")) };
+      if (!d.origen || !d.destino || d.origen === d.destino) throw new Error("Elegí dos cuentas distintas.");
+      const f = String(fd.get("fecha") ?? "");
+      if (f && f !== hoy) {
+        d.fecha = f;
+        const mf = String(fd.get("motivo_fecha") ?? "").trim();
+        if (mf) d.motivo_fecha = mf;
+      }
+      return d;
+    }, async (r) => {
+      aviso(`Listo: pasó como ${formaEntrega(r?.forma).toLowerCase()}.`, "ok");
+      await recargar();
+    }, async (d) => {
+      const o = lista.find((c) => c.id === d.origen), x = lista.find((c) => c.id === d.destino);
+      const queda = (o?.saldo ?? 0) - d.monto;
+      return revisarAntes({ titulo: "Revisá el pase entre cuentas", filas: [
+        ["Sale de", o?.nombre ?? ""],
+        ["Entra a", x?.nombre ?? ""],
+        ["Monto", fmt(d.monto)],
+        ["Queda en " + (o?.nombre ?? "la cuenta"), fmt(queda), queda < 0 ? "rojo" : void 0],
+        ...d.fecha ? [["Fecha", fechaCorta(d.fecha), "ambar"]] : []
+      ], alertas: queda < 0 ? [["No alcanza: la base lo va a frenar.", "rojo"]] : [], confirmar: "Pasar la plata" });
+    });
+  }
+  const fDu = $("#f-dueno");
+  if (fDu) formulario(fDu, "dueno_movimiento", (fd) => {
+    const motivo = String(fd.get("motivo") ?? "").trim();
+    if (!motivo) throw new Error("Escribí el motivo.");
+    return { instrumento_id: fd.get("caja"), forma: fd.get("forma"), sentido: fd.get("sentido"), monto: montoDe(fd.get("monto")), motivo };
+  }, recargar, async (d) => revisarAntes({
+    titulo: "Revisá el movimiento del dueño",
+    filas: [
+      ["Qué pasa", SENTIDO_DUENO[d.sentido]],
+      ["Cuenta", `${lista.find((c) => c.id === d.instrumento_id)?.nombre ?? ""}, ${formaEntrega(d.forma)}`],
+      ["Monto", fmt(d.monto)],
+      ["Motivo", d.motivo]
+    ],
+    confirmar: "Registrar"
+  }));
+  const fCap = $("#f-capital");
+  if (fCap) {
+    let op = "capital_aporte";
+    fCap.querySelector('select[name="tipo_cap"]').addEventListener("change", (e) => {
+      op = e.target.value;
+    });
+    fCap.addEventListener("submit", () => {
+      fCap.dataset.op = op;
+    }, true);
+    formularioVarias(
+      fCap,
+      () => fCap.dataset.op || op,
+      (fd) => ({ instrumento_id: fd.get("caja"), forma: fd.get("forma"), monto: montoDe(fd.get("monto")) }),
+      async (r) => {
+        aviso(r?.estado === "pendiente" ? "Listo: el retiro queda pendiente hasta que otro Administrador lo confirme." : "Listo.", "ok");
+        await recargar();
+      },
+      async (d) => revisarAntes({
+        titulo: op === "capital_aporte" ? "Revisá el aporte de capital" : "Revisá el retiro de capital",
+        filas: [["Cuenta", `${lista.find((c) => c.id === d.instrumento_id)?.nombre ?? ""}, ${formaEntrega(d.forma)}`], ["Monto", fmt(d.monto)]],
+        confirmar: "Registrar"
+      })
+    );
+  }
+  if (per?.banco) cargarBanco(lista, hoy, recargar);
+  const fMov = $("#f-movs");
+  if (fMov) {
+    fMov.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(fMov);
+      try {
+        const m = await leer(sb.rpc("movimientos_cuenta", { p_instrumento_id: fd.get("cuenta"), p_desde: fd.get("desde"), p_hasta: fd.get("hasta") }));
+        $("#c-movs").innerHTML = m.length ? `<table><thead><tr><th>Fecha</th><th>Qué</th><th>Forma</th><th class="n">Entra</th><th class="n">Sale</th><th class="n">Queda</th></tr></thead><tbody>
+          ${m.map((x) => `<tr><td>${esc(fechaCorta(x.fecha))}</td><td>${esc(QUE_MOVIMIENTO[x.movimiento] ?? QUE_EVENTO[x.tipo_evento] ?? x.tipo_evento)}${x.detalle ? `<br><span class="pista">${esc(x.detalle)}</span>` : ""}</td>
+            <td>${x.forma ? esc(formaEntrega(x.forma)) : '<span class="t-ambar">sin forma</span>'}</td><td class="n">${Number(x.entra) ? fmt(x.entra) : ""}</td>
+            <td class="n">${Number(x.sale) ? fmt(x.sale) : ""}</td><td class="n">${fmt(x.saldo)}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">No hubo movimientos en ese período.</p>`;
+      } catch (err) {
+        aviso(err.message, "error");
+      }
+    });
+    leer(sb.rpc("movimientos_sin_forma")).then((sin) => {
+      const grupos = {};
+      sin.forEach((x) => {
+        grupos[x.detalle] = (grupos[x.detalle] ?? 0) + 1;
+      });
+      $("#c-sinforma").innerHTML = sin.length ? `<div class="alerta a-ambar"><strong>Revisar formas de pago</strong><ul>${Object.entries(grupos).map(([d, k]) => `<li>${esc(d)}${k > 1 ? ` (${k})` : ""}</li>`).join("")}</ul></div>` : "";
+    }).catch(() => {
+    });
+  }
+}
+const QUE_MOVIMIENTO = {
+  entrega: "Entrega de préstamo",
+  cobro: "Cobro",
+  gasto: "Gasto",
+  dueno: "Movimiento del dueño",
+  aporte_capital: "Aporte de capital",
+  retiro_capital: "Retiro de capital",
+  transferencia: "Pase entre cuentas",
+  cuota_banco: "Cuota del banco",
+  devolucion_pago: "Pago devuelto"
+};
+const QUE_EVENTO = {
+  saldo_inicial_migrado: "Saldo de la carga",
+  prestamo_bancario_registrado: "Préstamo del banco recibido",
+  mora_resuelta: "Mora cobrada",
+  aporte_capital: "Aporte de capital",
+  egreso_registrado: "Egreso",
+  ingreso_registrado: "Ingreso"
+};
+function formularioVarias(form, operacionDe, armarDatos, alTerminar, revisar) {
+  let cmd = crypto.randomUUID();
+  atarFormaCuenta(form);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const boton = form.querySelector("button[type=submit]");
+    boton.disabled = true;
+    aviso("");
+    try {
+      const datos = armarDatos(new FormData(form));
+      if (revisar && !await revisar(datos)) return;
+      const resultado = await comando(operacionDe(), cmd, datos);
+      cmd = crypto.randomUUID();
+      aviso("Listo.");
+      await alTerminar(resultado);
+    } catch (err) {
+      if (err.status && err.status >= 400 && err.status < 500 && err.status !== 409) cmd = crypto.randomUUID();
+      aviso(err.message, "error");
+    } finally {
+      boton.disabled = false;
+    }
+  });
+}
+async function cargarBanco(lista, hoy, recargar) {
+  let obl = [];
+  try {
+    obl = await leer(sb.rpc("obligaciones_banco"));
+  } catch (err) {
+    $("#c-banco").innerHTML = `<p class="alerta a-ambar">${esc(err.message)}</p>`;
+    return;
+  }
+  const activas = obl.filter((o) => o.estado === "activa");
+  if (!activas.length) {
+    $("#c-banco").innerHTML = `<p class="pista">No hay préstamos del banco activos.</p>`;
+    return;
+  }
+  $("#c-banco").innerHTML = activas.map((o, i) => `<div class="tarjeta"><strong>${esc(o.entidad)}</strong>
+    <div class="datos"><span>Capital pendiente</span><span>${fmt(o.capital_pendiente)}</span><span>Interés pendiente</span><span>${fmt(o.interes_pendiente)}</span>
+    <span>Cuotas que faltan</span><span>${o.cuotas_pendientes}</span>
+    ${o.proxima_cuota ? `<span>Próxima cuota</span><span>${fmt(Number(o.proxima_cuota.capital_pendiente) + Number(o.proxima_cuota.interes_pendiente))}, vence el ${esc(fechaCorta(o.proxima_cuota.vencimiento))}</span>` : ""}</div>
+    <form class="formulario" data-obl="${esc(o.obligacion_id)}" id="f-banco-${i}"><strong>Pagar cuota</strong>
+      <label>Forma de pago ${selectForma("forma", "transferencia")}</label>
+      <label>Sale de <select name="caja" required data-saldo="si"></select></label>
+      <div class="fila"><label>Capital <input name="capital" inputmode="numeric" value="${o.proxima_cuota ? fmt(o.proxima_cuota.capital_pendiente) : ""}"></label>
+      <label>Interés <input name="interes" inputmode="numeric" value="${o.proxima_cuota ? fmt(o.proxima_cuota.interes_pendiente) : ""}"></label></div>
+      <label>Fecha del pago <input name="fecha" type="date" value="${esc(hoy)}" max="${esc(hoy)}"></label>
+      <label data-tarde hidden>Por qué se carga tarde <input name="motivo_fecha" maxlength="300"></label>
+      <p class="botones"><button type="submit">Pagar</button></p></form></div>`).join("");
+  activas.forEach((o, i) => {
+    const f = $(`#f-banco-${i}`);
+    const inF = f.querySelector('input[name="fecha"]'), tarde = f.querySelector("[data-tarde]");
+    inF.addEventListener("change", () => {
+      const t = inF.value && diasEntre(inF.value, hoy) > 3;
+      tarde.hidden = !t;
+      tarde.querySelector("input").required = t;
+    });
+    formulario(f, "banco_cuota", (fd) => {
+      const d = {
+        obligacion_id: o.obligacion_id,
+        instrumento_id: fd.get("caja"),
+        forma: fd.get("forma"),
+        capital: String(fd.get("capital") ?? "").trim() ? montoDe(fd.get("capital")) : 0,
+        interes: String(fd.get("interes") ?? "").trim() ? montoDe(fd.get("interes")) : 0
+      };
+      if (d.capital + d.interes <= 0) throw new Error("Escribí cuánto va a capital y cuánto a interés.");
+      const fe = String(fd.get("fecha") ?? "");
+      if (fe && fe !== hoy) {
+        d.fecha = fe;
+        const mf = String(fd.get("motivo_fecha") ?? "").trim();
+        if (mf) d.motivo_fecha = mf;
+      }
+      return d;
+    }, recargar, async (d) => revisarAntes({ titulo: "Revisá el pago al banco", filas: [
+      ["Préstamo", o.entidad],
+      ["Sale de", `${lista.find((c) => c.id === d.instrumento_id)?.nombre ?? ""}, ${formaEntrega(d.forma)}`],
+      ["Capital", fmt(d.capital)],
+      ["Interés", fmt(d.interes)],
+      ["Total", fmt(d.capital + d.interes)],
+      ...d.fecha ? [["Fecha", fechaCorta(d.fecha), "ambar"]] : []
+    ], confirmar: "Pagar" }));
+  });
+}
+async function agregarDevolverPago(pr, recargar) {
+  let p = null;
+  try {
+    [p] = await leer(sb.rpc("pago_para_devolver", { p_prestamo_id: pr }));
+  } catch {
+    return;
+  }
+  if (!p) return;
+  const lugar = $("#gestiones");
+  if (!lugar) return;
+  lugar.insertAdjacentHTML("afterend", `<h3>Devolver el último pago</h3>
+    <p class="pista">Pago del ${esc(fechaCorta(p.fecha))} por ${fmt(p.importe)}, ${esc(p.cuenta ?? "")}${p.forma ? `, ${esc(formaEntrega(p.forma).toLowerCase())}` : ""}.</p>
+    ${p.se_puede ? `<form id="f-devolver" class="formulario"><label>Por qué se devuelve <input name="motivo" maxlength="300" required placeholder="por ejemplo: se cargó dos veces"></label>
+      <p class="botones"><button type="submit" class="peligro">Devolver el pago</button></p></form>` : `<p class="pista">No se puede devolver: ${esc(p.razon ?? "")}</p>`}`);
+  const f = $("#f-devolver");
+  if (!f) return;
+  formulario(f, "pago_devolver", (fd) => {
+    const motivo = String(fd.get("motivo") ?? "").trim();
+    if (motivo.length < 10) throw new Error("Escribí por qué se devuelve el pago (10 letras como mínimo).");
+    return { prestamo_id: pr, evento_pago_id: p.evento_id, motivo };
+  }, recargar, async (d) => revisarAntes({
+    titulo: "Revisá la devolución",
+    filas: [
+      ["Pago", `${fechaCorta(p.fecha)}, ${fmt(p.importe)}`],
+      ["Sale de", `${p.cuenta ?? ""}${p.forma ? `, ${formaEntrega(p.forma)}` : ""}`],
+      ["Motivo", d.motivo]
+    ],
+    alertas: [["El pago se deshace: el préstamo vuelve a deber esa plata.", "rojo"]],
+    confirmar: "Devolver"
+  }));
 }
 const hoyLocal = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Asuncion" }).format(/* @__PURE__ */ new Date());
 const fechaCorta = (f) => f ? String(f).slice(0, 10).split("-").reverse().join("/") : "";
