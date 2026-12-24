@@ -209,9 +209,12 @@ function situacionCliente(e, hoy) {
       s.push({ tipo: "excepcion", regla: "REVISION_VENCIDA", texto: `Hay datos de la ficha sin revisar desde el ${fecha(rev)}. Lo mejor es revisarlos con el cliente y actualizarlos en la ficha.` });
     }
   }
-  if ((Number(e.cedula_repetida) > 0 || Number(e.telefono_repetido) > 0) && !e.repetido_resuelto) {
-    const que = Number(e.cedula_repetida) > 0 ? "La CI está cargada" : "Un teléfono está cargado";
-    s.push({ tipo: "duplicado", texto: `${que} en otro cliente. Para aprobar hay que dejar escrito por qué no es un problema.` });
+  if (e.freno_ci?.texto) {
+    const t = String(e.freno_ci.texto);
+    s.push({ tipo: "freno", regla: "CI", texto: `${t.charAt(0).toUpperCase()}${t.slice(1)}.` });
+  }
+  if (Number(e.telefono_repetido) > 0 && !e.repetido_resuelto) {
+    s.push({ tipo: "duplicado", texto: "Un teléfono está cargado en otro cliente. Para aprobar hay que dejar escrito por qué no es un problema." });
   }
   if (Number(e.prestamos_activos) >= PARAM.max_prestamos) {
     s.push({ tipo: "freno", texto: `Ya tiene ${e.prestamos_activos} préstamos activos o aprobados; el máximo es ${PARAM.max_prestamos}.` });
@@ -234,7 +237,7 @@ function htmlControles({ entrega = true } = {}) {
     <label data-c="primer" hidden><span data-texto-primer></span> ${motivo("aut_primer")}</label>
     <label data-c="cuotas" hidden><span data-texto-cuotas></span> ${motivo("aut_cuotas")}</label>
     ${EXCEPCIONES.map((r) => `<label data-c="exc_${r}" hidden>Excepción por ${esc(REGLAS[r].toLowerCase())} (Administrador o Supervisor). Motivo ${motivo(`exc_${r}`)}</label>`).join("")}
-    <label data-c="duplicado" hidden>Por qué la CI o el teléfono repetido no es un problema ${motivo("resolucion")}</label>
+    <label data-c="duplicado" hidden>Por qué el teléfono repetido no es un problema ${motivo("resolucion")}</label>
     ${entrega ? `<label data-c="tope" hidden><span data-texto-tope></span> ${motivo("aut_tope")}</label>` : ""}
     <p class="pista" data-c="admin" hidden>Las autorizaciones las da solo un Administrador y quedan con su nombre en el préstamo.</p>
   </div>`;
@@ -300,8 +303,8 @@ function leerControles(fd, c, { aprobar = true, entrega = false } = {}) {
       exc.forEach((x) => out.filas.push([`Excepción: ${REGLAS[x.regla]}`, x.motivo, "ambar"]));
     }
     if (c.duplicado) {
-      out.aprobar.resolucion_duplicado = { motivo: motivo("resolucion", "la CI o el teléfono repetido") };
-      out.filas.push(["CI o teléfono repetido", out.aprobar.resolucion_duplicado.motivo]);
+      out.aprobar.resolucion_duplicado = { motivo: motivo("resolucion", "el teléfono repetido") };
+      out.filas.push(["Teléfono repetido", out.aprobar.resolucion_duplicado.motivo]);
     }
   }
   if (entrega && c.tope) {
@@ -670,7 +673,8 @@ async function controlesEntrega(pr, cl, monto, estado = null) {
   const d = v ? Number(v.dias_restantes) : null;
   const faltaVisita = dom?.estado === "FALTA";
   const noCoincide = dom?.estado === "NO_COINCIDE";
-  const html = `<div id="entrega-domicilio">${htmlDomicilio(dom, { boton: false })}
+  const frenoCi = e?.freno_ci?.texto ? `${String(e.freno_ci.texto).charAt(0).toUpperCase()}${String(e.freno_ci.texto).slice(1)}.` : null;
+  const html = `${frenoCi ? `<p class="alerta a-rojo" id="entrega-freno-ci">${esc(frenoCi)} No se puede entregar.</p>` : ""}<div id="entrega-domicilio">${htmlDomicilio(dom, { boton: false })}
       ${faltaVisita ? `<label><span><input type="checkbox" name="ent_sin_visita"> Entregar sin visita (autorización del Administrador)</span></label>
       <label data-sin-visita hidden>Motivo de la entrega sin visita <input name="aut_sin_visita" maxlength="300" autocomplete="off"></label>` : ""}</div>${v ? `<div class="datos" id="entrega-plazos"><span>Aprobado el</span><span>${fecha(v.aprobado_el)}</span>
       <span>La aprobación vence</span><span${d <= 5 ? ' class="t-ambar"' : ""}>${fecha(v.vence_el)} (${d < 0 ? "vencida" : d === 0 ? "vence hoy" : `quedan ${d} ${d === 1 ? "día" : "días"}`})</span>
@@ -681,6 +685,7 @@ async function controlesEntrega(pr, cl, monto, estado = null) {
     const extra = {};
     const filas = [];
     const alertas = [];
+    if (frenoCi) throw new Error(`${frenoCi} No se puede entregar.`);
     if (noCoincide) throw new Error(lineaDomicilio(dom)[0] + " Se puede cargar una visita nueva que lo confirme o cerrar sin entregar.");
     if (faltaVisita) {
       if (fd.get("ent_sin_visita") !== "on") {
@@ -1273,7 +1278,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.43";
+export const VERSION_APP = "0.44";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -2445,7 +2450,7 @@ async function datosParaPrestar(cl) {
     return;
   }
   const d = e.datos;
-  const s = situacionCliente(e, hoyNegocio()).filter((x) => x.tipo !== "duplicado");
+  const s = situacionCliente(e, hoyNegocio()).filter((x) => x.tipo !== "duplicado" && x.regla !== "CI");
   const mostrarForm = (abierto) => {
     const g = d ?? {};
     const tipo = g.tipo_cliente ?? "";
@@ -2617,6 +2622,59 @@ async function seccionDatosCliente(cl, historial) {
     formulario(f, "pedido_datos_responder", (fd) => ({ pedido_id: f.closest("li").dataset.pedido, resultado, detalle: String(fd.get("detalle") ?? "").trim() }), recargar);
   });
 }
+async function seccionCiRepetida(cl, repetidaCon) {
+  const lugar = $("#ficha-ci");
+  const x = await leer(sb.rpc("ci_repetida_cliente", { p_cliente_id: cl }));
+  if (!lugar || !lugar.isConnected || !x) return;
+  void repetidaCon;
+  const otrosIds = Array.isArray(x.otros) ? x.otros.map((o) => o.cliente_id) : [];
+  const nombres = await nombresDe(otrosIds);
+  const lista = otrosIds.map((id, i) => {
+    const o = Array.isArray(x.otros) ? x.otros[i] : null;
+    return `${nombres[i]}${o?.fraude ? ` (marcada como fraude el ${fecha(o.fraude_desde)})` : ""}`;
+  }).join(", ");
+  let html = "";
+  if (x.fraude) {
+    html = `<p class="alerta a-rojo">Ficha marcada como fraude el ${esc(fecha(x.fraude.desde))}${x.fraude.quien ? ` por ${esc(x.fraude.quien)}` : ""}: no recibe préstamos.${x.fraude.motivo ? ` Motivo: ${esc(x.fraude.motivo)}` : ""}</p>
+      ${lista ? `<p class="pista">La misma CI está cargada en: ${esc(lista)}.</p>` : ""}`;
+  } else if (x.freno?.codigo === "CI_REPETIDA") {
+    html = `<p class="alerta a-rojo">La misma CI está cargada en ${lista ? esc(lista) : "otro cliente"}. Mientras dos clientes tengan la misma CI, ninguno recibe plata.</p>
+      <p class="pista">Si fue un error de datos, el Administrador corrige la CI de la ficha equivocada en Editar datos, con motivo. Si una de las fichas es falsa, el Administrador la marca como fraude: ese cliente no recibe más préstamos y el otro queda libre.</p>`;
+  } else if (lista) {
+    html = `<p class="alerta a-ambar">La misma CI está cargada en: ${esc(lista)}. No frena a este cliente.</p>`;
+  }
+  if (x.puede_marcar) {
+    html += `<p><button type="button" class="secundario" id="fraude-abrir">Marcar esta ficha como fraude</button></p>
+      <form id="f-fraude" hidden><label>Por qué esta ficha es fraude <input name="motivo" maxlength="500" autocomplete="off" placeholder="Por ejemplo: la cédula es de otra persona, confirmado con la original"></label>
+      <p class="pista">No se deshace: este cliente no va a recibir más préstamos. Los préstamos que ya tiene se siguen cobrando.</p>
+      <div><button type="submit" class="peligro">Marcar como fraude</button> <button type="button" class="secundario" id="fraude-cancelar">Cancelar</button></div></form>`;
+  }
+  lugar.innerHTML = html;
+  if (!x.puede_marcar) return;
+  const form = $("#f-fraude");
+  $("#fraude-abrir").addEventListener("click", () => {
+    form.hidden = false;
+    $("#fraude-abrir").hidden = true;
+  });
+  $("#fraude-cancelar").addEventListener("click", () => {
+    form.hidden = true;
+    $("#fraude-abrir").hidden = false;
+  });
+  const nombre = $("h2")?.textContent?.trim() ?? "este cliente";
+  formulario(form, "cliente_marcar_fraude", (fd) => {
+    const motivo = String(fd.get("motivo") ?? "").trim();
+    if (motivo.length < MOTIVO_MIN) throw new Error(`Escribí por qué esta ficha es fraude (al menos ${MOTIVO_MIN} letras).`);
+    return { cliente_id: cl, motivo };
+  }, () => vistaFicha(cl), (d) => revisarAntes({
+    titulo: "Revisá antes de marcar como fraude",
+    filas: [["Cliente", nombre], ["La misma CI está en", lista || "otro cliente"], ["Motivo", d.motivo]],
+    alertas: [
+      ["No se deshace: este cliente no va a recibir más préstamos, ni aprobados ni entregas.", "rojo"],
+      ["Los otros clientes con esta CI dejan de estar frenados por ella.", "ambar"]
+    ],
+    confirmar: "Marcar como fraude"
+  }));
+}
 async function vistaFicha(cl, guardado) {
   const [[cliente], [ficha], [res], prestamos, pagos, historial, [carpeta]] = await Promise.all([
     leer(sb.from("vista_clientes").select("cliente_id,nombre,estado,fecha_alta").eq("cliente_id", cl)),
@@ -2637,9 +2695,8 @@ async function vistaFicha(cl, guardado) {
   const noAlDia = prestamosNoAlDia(prestamos);
   const tel = soloDigitos(f.telefono || f.telefono2);
   const wa = linkWhatsApp(f.whatsapp || f.telefono);
-  const [conCedula, conTelefono] = await Promise.all([nombresDe(f.cedula_repetida_con), nombresDe(f.telefono_repetido_con)]);
+  const [conTelefono] = await Promise.all([nombresDe(f.telefono_repetido_con)]);
   const alertas = [
-    conCedula.length ? `La misma cédula está cargada en: ${conCedula.join(", ")}. Revisá si es la misma persona antes de prestarle.` : "",
     conTelefono.length ? `Comparte teléfono con: ${conTelefono.join(", ")}. Si es un familiar, está bien; si no, revisalo antes de prestarle.` : "",
     ...atraso > 0 ? [] : noAlDia.map((p) => `${textoNoAlDia(p)} Hasta que esté al día no se le da otro préstamo.`)
   ].filter(Boolean);
@@ -2655,6 +2712,7 @@ async function vistaFicha(cl, guardado) {
       <span>Cliente desde</span><span>${fecha(cliente.fecha_alta)}</span>
     </div>
     ${falta.length ? `<p class="alerta a-rojo" id="ficha-falta">Ficha incompleta. Falta: ${esc(falta.join(", "))}. Tocá Editar datos para completarla.</p>` : ""}
+    <div id="ficha-ci"></div>
     ${alertas.map((t) => `<p class="alerta a-ambar">${esc(t)}</p>`).join("")}
     <div id="aviso-firma"></div>
     <div id="ficha-domicilio"></div>
@@ -2693,6 +2751,10 @@ async function vistaFicha(cl, guardado) {
   seccionDatosCliente(cl, historial).catch((err) => {
     const lugar = $("#datos-cliente");
     if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron mostrar los datos del cliente: ${esc(err.message)}</p>`;
+  });
+  seccionCiRepetida(cl, f.cedula_repetida_con).catch(() => {
+    const lugar = $("#ficha-ci");
+    if (lugar && f.cedula_repetida_con?.length) lugar.innerHTML = `<p class="alerta a-rojo">La misma CI está cargada en otro cliente: mientras sea así, ninguno de los dos recibe plata. No se pudo leer el detalle.</p>`;
   });
   seccionTildes(cl).catch((err) => {
     const lugar = $("#tildes-carpeta");
