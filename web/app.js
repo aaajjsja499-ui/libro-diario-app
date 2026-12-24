@@ -115,7 +115,40 @@ const TIPOS_CLIENTE = {
   INDEPENDIENTE_FORMAL: "Independiente formal (con RUC)",
   INDEPENDIENTE_INFORMAL: "Independiente informal"
 };
-const RESULTADOS_VISITA = { CONFIRMADO: "Confirmado: vive ahí", INCONSISTENTE: "Inconsistente", NO_REALIZADA: "No se pudo hacer" };
+const RESULTADOS_VISITA = { CONFIRMADO: "Coincide con lo declarado", INCONSISTENTE: "No coincide con lo declarado", NO_REALIZADA: "No se pudo hacer" };
+const POR_DOMICILIO = {
+  ALTA: "el primer crédito",
+  ACTUALIZACION: "la actualización de datos",
+  CAMBIO_DIRECCION: "el cambio de dirección",
+  MIGRACION: "la carga del libro anterior"
+};
+const ORIGEN_DOMICILIO = {
+  VISITA: "visita",
+  SOLICITUD_EN_CASA: "solicitud tomada en la casa",
+  SOLICITUD_EN_CASA_ANTERIOR: "solicitud tomada en la casa, sin constancia propia (anterior al 24/12/2026)",
+  MIGRACION: "cliente del libro anterior"
+};
+function textoPorDomicilio(d) {
+  const t = POR_DOMICILIO[d?.por] ?? "el alta del cliente";
+  return d?.por === "ACTUALIZACION" || d?.por === "CAMBIO_DIRECCION" ? `${t} del ${fecha(d.desde)}` : t;
+}
+function lineaDomicilio(d) {
+  if (!d) return ["No se pudo leer el domicilio del cliente.", "ambar"];
+  if (d.estado === "VERIFICADO") {
+    const quien = d.responsable && d.origen === "VISITA" ? `, ${d.responsable}` : "";
+    return [d.origen === "MIGRACION" ? "Verificado: cliente del libro anterior, hasta su próxima actualización de datos." : `Verificado el ${fecha(d.fecha)} (${ORIGEN_DOMICILIO[d.origen] ?? "visita"}${quien}).`, "verde"];
+  }
+  if (d.estado === "NO_COINCIDE") {
+    return [`No coincide con lo declarado (${ORIGEN_DOMICILIO[d.origen] ?? "visita"} del ${fecha(d.fecha)}${d.nota ? `: ${d.nota}` : ""}). Así no se entrega.`, "rojo"];
+  }
+  return [`Falta la visita al domicilio por ${textoPorDomicilio(d)}. Sin ella no se entrega.`, "ambar"];
+}
+function htmlDomicilio(d, { boton = true } = {}) {
+  const [t, color] = lineaDomicilio(d);
+  return `<p class="alerta a-${color === "verde" ? "verde" : color}" data-domicilio>${esc(t)}</p>
+    ${boton && d && d.estado !== "VERIFICADO" ? `<p><button type="button" class="secundario" data-cargar-visita>Cargar la visita al domicilio</button></p>` : ""}`;
+}
+const leerDomicilio = (cl) => leer(sb.rpc("domicilio_cliente", { p_cliente_id: cl })).catch(() => null);
 const RAZONES_CIERRE = { NO_SE_PRESTA: "No se presta (lo decide el negocio)", CLIENTE_DESISTIO: "El cliente desistió" };
 const REGLAS = {
   PRIMER_PRESTAMO: "Primer préstamo",
@@ -130,7 +163,7 @@ const REGLAS = {
 };
 document.addEventListener("change", (e) => {
   if (e.target?.name !== "ent_sin_visita") return;
-  const l = e.target.closest("fieldset")?.querySelector("[data-sin-visita]");
+  const l = e.target.closest("#entrega-domicilio, fieldset")?.querySelector("[data-sin-visita]");
   if (l) l.hidden = !e.target.checked;
 });
 const EXCEPCIONES = ["CI_VENCIDA", "ANTIGUEDAD", "REVISION_VENCIDA"];
@@ -198,11 +231,6 @@ function htmlControles({ entrega = true } = {}) {
   const motivo = (n) => `<input name="${n}" maxlength="300" autocomplete="off">`;
   return `<div id="c-aprobar" class="controles">
     <label><span><input type="checkbox" name="evaluacion"> Evalué hoy al cliente y su capacidad de pago</span></label>
-    <fieldset data-c="visita" hidden><legend>Visita al domicilio (la solicitud no se tomó ahí). Para aprobar es opcional; si no la cargás, se pide al entregar</legend>
-      <div class="fila"><label>Fecha <input type="date" name="visita_fecha"></label>
-      <label>Quién fue <input name="visita_resp" maxlength="80"></label></div>
-      <label>Resultado <select name="visita_res"><option value="">Elegir…</option>
-        ${Object.entries(RESULTADOS_VISITA).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("")}</select></label></fieldset>
     <label data-c="primer" hidden><span data-texto-primer></span> ${motivo("aut_primer")}</label>
     <label data-c="cuotas" hidden><span data-texto-cuotas></span> ${motivo("aut_cuotas")}</label>
     ${EXCEPCIONES.map((r) => `<label data-c="exc_${r}" hidden>Excepción por ${esc(REGLAS[r].toLowerCase())} (Administrador o Supervisor). Motivo ${motivo(`exc_${r}`)}</label>`).join("")}
@@ -214,7 +242,6 @@ function htmlControles({ entrega = true } = {}) {
 function condiciones(e, s, { monto, cuotas, enDomicilio, entrega }) {
   const primer = Boolean(e?.primer_prestamo) && Number(monto) > PARAM.primer_max;
   return {
-    visita: enDomicilio === false,
     primer,
     mayor: primer && Number(monto) > PARAM.primer_excepcion_max,
     cuotas: Number(cuotas) > PARAM.max_cuotas,
@@ -229,7 +256,6 @@ function ajustarControles(caja, c) {
     const el = caja.querySelector(`[data-c="${k}"]`);
     if (el) el.hidden = !si;
   };
-  ver("visita", c.visita);
   ver("primer", c.primer);
   ver("cuotas", c.cuotas);
   for (const r of EXCEPCIONES) ver(`exc_${r}`, c.excepciones.includes(r));
@@ -256,19 +282,6 @@ function leerControles(fd, c, { aprobar = true, entrega = false } = {}) {
     if (fd.get("evaluacion") !== "on") throw new Error("Falta marcar que evaluaste hoy al cliente y su capacidad de pago.");
     out.aprobar.evaluacion = true;
     out.filas.push(["Evaluación del cliente", "Hecha hoy"]);
-    if (c.visita) {
-      const v = { fecha: txt("visita_fecha"), responsable: txt("visita_resp"), resultado: txt("visita_res") };
-      const vacia = !v.fecha && !v.responsable && !v.resultado;
-      if (vacia && entrega) throw new Error("La solicitud no se tomó en el domicilio del cliente: para entregar falta la visita (fecha, quién fue y resultado). Si todavía no se hizo, usá Solo aprobar.");
-      if (vacia) {
-        out.filas.push(["Visita al domicilio", "Sin visita: se pide al entregar", "ambar"]);
-      } else {
-        if (!v.fecha || !v.responsable || !v.resultado) throw new Error("La visita al domicilio necesita fecha, quién fue y resultado (o dejala toda vacía para cargarla al entregar).");
-        out.aprobar.visita = v;
-        out.filas.push(["Visita al domicilio", `${fecha(v.fecha)}, ${v.responsable}: ${RESULTADOS_VISITA[v.resultado]}`, v.resultado === "CONFIRMADO" ? void 0 : "rojo"]);
-        if (v.resultado !== "CONFIRMADO") out.alertas.push(["Con una visita que no confirmó el domicilio no se aprueba.", "rojo"]);
-      }
-    }
     const aut = [];
     if (c.primer) {
       const regla = c.mayor ? "PRIMER_PRESTAMO_MAYOR" : "PRIMER_PRESTAMO";
@@ -494,7 +507,8 @@ async function vistaInicio() {
       <button id="i-cobros" class="secundario">Cobros de hoy</button>
       <button id="i-mora" class="secundario">Ajustes de mora</button>
       <button id="i-cobrado" class="secundario">Lo cobrado</button>
-      <button id="i-gastos" class="secundario">Gastos</button></p>
+      <button id="i-gastos" class="secundario">Gastos</button>
+      <button id="i-visitas" class="secundario">Visitas al domicilio</button></p>
     <section class="inicio-bloque" id="i-aprobar"><h3>Esperan tu aprobación${porAprobar.length ? ` (${porAprobar.length})` : ""}</h3>
       ${porAprobar.length ? listaInicio(porAprobar, clientes, (p) => p.monto_solicitado) : '<p class="pista">No hay solicitudes esperando.</p>'}</section>
     <section class="inicio-bloque" id="i-entregar"><h3>Aprobados, falta entregar${porEntregar.length ? ` (${porEntregar.length})` : ""}</h3>
@@ -526,6 +540,10 @@ async function vistaInicio() {
   $("#i-gastos").addEventListener("click", () => {
     marcarMenu("inicio");
     vistaGastos().catch((err) => aviso(err.message, "error"));
+  });
+  $("#i-visitas").addEventListener("click", () => {
+    marcarMenu("inicio");
+    vistaVisitas().catch((err) => aviso(err.message, "error"));
   });
   $("#i-cliente").addEventListener("click", () => {
     marcarMenu("clientes");
@@ -610,24 +628,23 @@ async function cargarHistorial(pr) {
     ${h.motivo ? `<span class="pista">Motivo: ${esc(h.motivo)}</span>` : ""}</li>`).join("")}</ul>`;
 }
 async function controlesEntrega(pr, cl, monto, estado = null) {
-  const [lista, e] = await Promise.all([
+  const [lista, e, dom] = await Promise.all([
     leer(sb.rpc("aprobados_por_entregar")).catch(() => []),
-    estadoOtorgamiento(cl).catch(() => null)
+    estadoOtorgamiento(cl).catch(() => null),
+    leerDomicilio(cl)
   ]);
+  void estado;
   const v = (Array.isArray(lista) ? lista : []).find((x) => x.prestamo_id === pr) ?? null;
   const hoy = hoyNegocio();
   const evalVencida = !v?.evaluacion_el || String(v.evaluacion_vence_el).slice(0, 10) < hoy;
   const quedaria = Number(e?.capital_activo ?? 0) + Number(monto ?? 0);
   const tope = Boolean(e) && quedaria > PARAM.tope_cliente;
   const d = v ? Number(v.dias_restantes) : null;
-  const visita = !!estado && estado.captacion_in_situ !== true && "verificacion_domiciliaria_ok" in estado && estado.verificacion_domiciliaria_ok !== true;
-  const html = `${visita ? `<fieldset id="entrega-visita"><legend>Visita al domicilio: la solicitud no se tomó ahí y no hubo visita al aprobar. Sin visita confirmada no se entrega</legend>
-      <div class="fila"><label>Fecha <input type="date" name="ent_visita_fecha"></label>
-      <label>Quién fue <input name="ent_visita_resp" maxlength="80"></label></div>
-      <label>Resultado <select name="ent_visita_res"><option value="">Elegir…</option>
-        ${Object.entries(RESULTADOS_VISITA).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("")}</select></label>
-      <label><span><input type="checkbox" name="ent_sin_visita"> Entregar sin visita (autorización del Administrador)</span></label>
-      <label data-sin-visita hidden>Motivo de la entrega sin visita <input name="aut_sin_visita" maxlength="300" autocomplete="off"></label></fieldset>` : ""}${v ? `<div class="datos" id="entrega-plazos"><span>Aprobado el</span><span>${fecha(v.aprobado_el)}</span>
+  const faltaVisita = dom?.estado === "FALTA";
+  const noCoincide = dom?.estado === "NO_COINCIDE";
+  const html = `<div id="entrega-domicilio">${htmlDomicilio(dom, { boton: false })}
+      ${faltaVisita ? `<label><span><input type="checkbox" name="ent_sin_visita"> Entregar sin visita (autorización del Administrador)</span></label>
+      <label data-sin-visita hidden>Motivo de la entrega sin visita <input name="aut_sin_visita" maxlength="300" autocomplete="off"></label>` : ""}</div>${v ? `<div class="datos" id="entrega-plazos"><span>Aprobado el</span><span>${fecha(v.aprobado_el)}</span>
       <span>La aprobación vence</span><span${d <= 5 ? ' class="t-ambar"' : ""}>${fecha(v.vence_el)} (${d < 0 ? "vencida" : d === 0 ? "vence hoy" : `quedan ${d} ${d === 1 ? "día" : "días"}`})</span>
       <span>Evaluación del cliente</span><span${evalVencida ? ' class="t-ambar"' : ""}>${v.evaluacion_el ? `${fecha(v.evaluacion_el)}, vale hasta el ${fecha(v.evaluacion_vence_el)}` : "Sin evaluación"}</span></div>` : ""}
     ${evalVencida ? `<label><span><input type="checkbox" name="evaluacion"> Evalué hoy al cliente de nuevo (la evaluación vale ${PARAM.dias_evaluacion} días)</span></label>` : ""}
@@ -636,26 +653,18 @@ async function controlesEntrega(pr, cl, monto, estado = null) {
     const extra = {};
     const filas = [];
     const alertas = [];
-    if (visita) {
-      const vv = {
-        fecha: String(fd.get("ent_visita_fecha") ?? "").trim(),
-        responsable: String(fd.get("ent_visita_resp") ?? "").trim(),
-        resultado: String(fd.get("ent_visita_res") ?? "").trim()
-      };
-      const hayVisita = vv.fecha || vv.responsable || vv.resultado;
-      if (fd.get("ent_sin_visita") === "on") {
-        if (hayVisita) throw new Error("Cargaste la visita y marcaste entregar sin visita: va una o la otra.");
-        const m = String(fd.get("aut_sin_visita") ?? "").trim();
-        if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo de la entrega sin visita (al menos ${MOTIVO_MIN} letras).`);
-        extra.autorizaciones = [...extra.autorizaciones ?? [], { regla: "SIN_VISITA", motivo: m }];
-        filas.push([REGLAS.SIN_VISITA, m, "ambar"]);
-        alertas.push(["Se entrega sin visita al domicilio: va con la autorización del Administrador y queda con su nombre.", "ambar"]);
-      } else {
-        if (!vv.fecha || !vv.responsable || !vv.resultado) throw new Error("La solicitud no se tomó en el domicilio del cliente: para entregar falta la visita (fecha, quién fue y resultado), o la autorización del Administrador para entregar sin visita.");
-        extra.visita = vv;
-        filas.push(["Visita al domicilio", `${fecha(vv.fecha)}, ${vv.responsable}: ${RESULTADOS_VISITA[vv.resultado]}`, vv.resultado === "CONFIRMADO" ? void 0 : "rojo"]);
-        if (vv.resultado !== "CONFIRMADO") alertas.push(["La entrega necesita una visita confirmada; con una visita que no confirmó no se entrega, ni con autorización.", "rojo"]);
+    if (noCoincide) throw new Error(lineaDomicilio(dom)[0] + " Se puede cargar una visita nueva que lo confirme o cerrar sin entregar.");
+    if (faltaVisita) {
+      if (fd.get("ent_sin_visita") !== "on") {
+        throw new Error(`Falta la visita al domicilio por ${textoPorDomicilio(dom)}: cargala en Visitas al domicilio, o marcá la entrega sin visita (autorización del Administrador).`);
       }
+      const m = String(fd.get("aut_sin_visita") ?? "").trim();
+      if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo de la entrega sin visita (al menos ${MOTIVO_MIN} letras).`);
+      extra.autorizaciones = [...extra.autorizaciones ?? [], { regla: "SIN_VISITA", motivo: m }];
+      filas.push([REGLAS.SIN_VISITA, m, "ambar"]);
+      alertas.push(["Se entrega sin visita al domicilio: va con la autorización del Administrador y queda con su nombre.", "ambar"]);
+    } else if (dom?.estado === "VERIFICADO") {
+      filas.push(["Domicilio", lineaDomicilio(dom)[0]]);
     }
     if (evalVencida) {
       if (fd.get("evaluacion") !== "on") throw new Error(`La evaluación del cliente tiene más de ${PARAM.dias_evaluacion} días o no está: marcá que lo evaluaste hoy.`);
@@ -731,7 +740,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         ${m.maximo < Number(p.monto_solicitado) ? `<p class="alerta a-ambar">Lo que pidió supera el máximo por ${fmt(Number(p.monto_solicitado) - m.maximo)}: para entregarlo hace falta la autorización del Administrador.</p>` : ""}` : `<p class="alerta a-ambar">No se pudo leer cuánto tiene el cliente en la calle. Revisá el monto con cuidado.</p>`}
         <p class="pista">Pidió ${fmt(p.monto_solicitado)} en ${nCuotas ? cuotaN(nCuotas) : "- cuotas"}. Al aprobar elegís cómo se calcula (valor de la cuota o tasa) y ves el resumen antes de confirmar.</p>
         <div id="notas-sol"></div>
-        ${enDomicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: la visita al domicilio se carga al aprobar o al entregar; sin visita confirmada no se entrega.</p>` : ""}
+        ${enDomicilio === false ? `<p class="pista">La solicitud no se tomó en el domicilio del cliente: el domicilio se verifica con una visita (Visitas al domicilio).</p>` : ""}
         <div><button type="button" id="ir-aprobar">Aprobar</button></div></div>
       <form id="f-rechazar"><strong>Rechazar</strong>
         <label>Motivo <input name="motivo" maxlength="300" required></label>
@@ -1236,7 +1245,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.38";
+export const VERSION_APP = "0.39";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -1479,6 +1488,10 @@ async function formularioSolicitud(cl, nombre) {
       <fieldset class="opciones"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
         <label><span><input type="radio" name="domicilio" value="si"> Sí, en su casa</span></label>
         <label><span><input type="radio" name="domicilio" value="no"> No (en otro lugar, por teléfono o por WhatsApp)</span></label></fieldset>
+      <fieldset class="opciones" id="sol-coincide" hidden><legend>¿El domicilio coincide con lo declarado en la ficha?</legend>
+        <label><span><input type="radio" name="coincide" value="si"> Sí, coincide</span></label>
+        <label><span><input type="radio" name="coincide" value="no"> No coincide</span></label>
+        <label data-que-no hidden>Qué no coincide <input name="coincide_nota" maxlength="500" autocomplete="off"></label></fieldset>
       <fieldset><legend>Verificación de la CI, en persona</legend>
         <label><span><input type="checkbox" name="verif_foto"> Vi la CI original y la foto es del cliente</span></label>
         <label><span><input type="checkbox" name="verif_nombre"> El nombre de la CI coincide con la ficha</span></label></fieldset>
@@ -1527,6 +1540,10 @@ async function formularioSolicitud(cl, nombre) {
     clearTimeout(espera);
     espera = setTimeout(verCondicion, 400);
   });
+  form.addEventListener("change", (e) => {
+    if (e.target.name === "domicilio") $("#sol-coincide").hidden = e.target.value !== "si";
+    if (e.target.name === "coincide") form.querySelector("[data-que-no]").hidden = e.target.value !== "no";
+  });
   await verCondicion();
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1542,6 +1559,17 @@ async function formularioSolicitud(cl, nombre) {
       if (!cuotas || cuotas > 60) throw new Error("Falta en cuántas cuotas lo quiere pagar (de 1 a 60).");
       const dom = fd.get("domicilio") === "si" ? true : fd.get("domicilio") === "no" ? false : null;
       if (dom === null) throw new Error("Indicá si tomaste la solicitud en el domicilio del cliente.");
+      const extraDom = {};
+      if (dom) {
+        const co = fd.get("coincide");
+        if (co !== "si" && co !== "no") throw new Error("Indicá si el domicilio coincide con lo declarado en la ficha.");
+        extraDom.domicilio_coincide = co === "si";
+        if (co === "no") {
+          const nota = String(fd.get("coincide_nota") ?? "").trim();
+          if (nota.length < MOTIVO_MIN) throw new Error(`Escribí qué no coincide con lo declarado (al menos ${MOTIVO_MIN} letras).`);
+          extraDom.domicilio_nota = nota;
+        }
+      }
       if (fd.get("verif_foto") !== "on" || fd.get("verif_nombre") !== "on") {
         throw new Error("Falta verificar en persona que la foto de la CI es del cliente y que el nombre coincide con la ficha.");
       }
@@ -1574,6 +1602,7 @@ async function formularioSolicitud(cl, nombre) {
           captacion_in_situ: dom,
           verif_ci_foto: true,
           verif_ci_nombre: true,
+          ...extraDom,
           ...Object.keys(notas).length ? { notas } : {}
         }
       };
@@ -1644,7 +1673,7 @@ async function vistaAprobarSolicitud(pr) {
 }
 async function vistaNuevoPrestamo(clientePre, sol = null) {
   if (!sol) return vistaSolicitud(clientePre);
-  const [clientes, listaCajas] = await Promise.all([nombresClientes(), cajas()]);
+  const [clientes, domSol] = await Promise.all([nombresClientes(), leerDomicilio(clientePre)]);
   const activos = [...clientes.values()].filter((c) => c.estado !== "inactivo" || c.cliente_id === clientePre);
   const opcionesCliente = sol ? activos.filter((c) => c.cliente_id === clientePre) : activos;
   const hoy = hoyNegocio();
@@ -1678,11 +1707,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
         <label>Primer pago <input name="primer" type="date" value="${primerPagoSugerido(hoy, "mensual", null)}"></label>
       </div>
       <p class="pista" data-solo="frances" hidden>En el sistema francés las cuotas vencen cada 30, 15 o 7 días desde la entrega.</p>
-      <div class="fila">
-        <label>Sale de <select name="caja" required>${listaCajas.map((c) => `<option value="${c.id}">${esc(c.nombre)}</option>`).join("")}</select></label>
-        <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option><option value="deposito">Depósito</option><option value="giro">Giro</option></select></label>
-      </div>
-      ${sol ? sol.en_domicilio === false ? `<p class="alerta a-ambar">La solicitud no se tomó en el domicilio del cliente: la visita al domicilio se puede cargar ahora o al entregar; sin visita confirmada no se entrega.</p>` : "" : `<fieldset class="opciones" id="c-solicitud"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
+      ${sol ? `<h3>Domicilio</h3><div id="sol-domicilio"><p class="pista">Leyendo…</p></div>` : `<fieldset class="opciones" id="c-solicitud"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
         <label><span><input type="radio" name="domicilio" value="si"> Sí, en su casa</span></label>
         <label><span><input type="radio" name="domicilio" value="no"> No (en otro lugar, por teléfono o por WhatsApp)</span></label></fieldset>
       <fieldset><legend>Verificación de la CI, en persona</legend>
@@ -1695,8 +1720,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       <div id="resumen">${htmlResumen(null, "manual")}</div>
       ${sol?.cuotas ? `<p class="pista">Las cuotas salen de la solicitud (${cuotaN(sol.cuotas)}); las podés cambiar según tu criterio.</p>` : ""}
       <p class="botones"><button type="button" class="secundario" id="cancelar">Cancelar</button>
-        ${sol ? `<button type="button" class="secundario" id="solo-aprobar">Solo aprobar</button>
-        <button type="submit">Aprobar y entregar</button>` : `<button type="button" class="secundario" id="solo-solicitud">Guardar solo la solicitud</button>
+        ${sol ? `<button type="submit" id="solo-aprobar">Aprobar</button>` : `<button type="button" class="secundario" id="solo-solicitud">Guardar solo la solicitud</button>
         <button type="submit">Crear préstamo</button>`}</p>
     </form>
     ${sol ? `<form id="f-rechazar-sol"><h3>Rechazar la solicitud</h3>
@@ -1861,6 +1885,11 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
   if (clientePre) verMargen();
   if (sol) programar();
   if (sol) {
+    const ld = $("#sol-domicilio");
+    if (ld) {
+      ld.innerHTML = htmlDomicilio(domSol);
+      ld.querySelector("[data-cargar-visita]")?.addEventListener("click", () => vistaCargarVisita(clientePre, () => vistaAprobarSolicitud(sol.prestamo_id)).catch((err) => aviso(err.message, "error")));
+    }
     leerCondicion(clientePre, sol.monto, sol.prestamo_id).then((c) => {
       const l = $("#sol-condicion");
       if (l) l.innerHTML = htmlCondicion(c);
@@ -1916,7 +1945,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
         }
         return;
       }
-      if (hasta === 3 && !fd.get("caja")) throw new Error("No hay ninguna caja para sacar la plata.");
+      if (hasta === 3) throw new Error("La aprobación no entrega plata: la entrega se hace desde el préstamo aprobado.");
       clearTimeout(espera);
       const s = await simular();
       if (!s) throw new Error("Completá monto, cuotas y valor de la cuota o tasa.");
@@ -1927,12 +1956,12 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       if (freno) throw new Error(`${freno.texto} No se puede aprobar.`);
       const c = condiciones(estadoCl, situacion, { monto: s.monto, cuotas: s.cuotas, enDomicilio: enDomicilio(), entrega: hasta === 3 });
       const ctrl = leerControles(fd, c, { aprobar: true, entrega: hasta === 3 });
-      const cajaNombre = listaCajas.find((c2) => c2.id === fd.get("caja"))?.nombre ?? "Caja";
       const m = margen ?? await margenCliente(cl, null).catch(() => null);
       const pasaAlAprobar = hasta === 2 && m && s.monto > m.maximo;
       const pasa = c.tope || pasaAlAprobar;
       const sinLugar = m && m.libres <= 0;
       const alertas = [...situacion.filter((x) => x.tipo === "freno").map((x) => [x.texto, "rojo"]), ...ctrl.alertas];
+      if (domSol && domSol.estado !== "VERIFICADO") alertas.push([lineaDomicilio(domSol)[0], "ambar"]);
       if (pasaAlAprobar) alertas.push([`Pasa el tope de ${fmt(PARAM.tope_cliente)} del cliente por ${fmt(s.monto - m.maximo)}. Para entregarlo va a hacer falta la autorización del Administrador.`, "ambar"]);
       if (sinLugar && !situacion.some((x) => x.tipo === "freno")) alertas.push([`Quedaría con ${fmt(m.activos + 1)} préstamos; el máximo es ${PARAM.max_prestamos}.`, "rojo"]);
       if (!m) alertas.push(["No se pudo comprobar el máximo del cliente.", "ambar"]);
@@ -1957,8 +1986,8 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
           [p.p_modo === "manual" ? "Tasa mensual resultante" : "Tasa mensual", pct(s.tasa_mensual), plazo.tasaAlta ? "ambar" : void 0],
           ["Primer pago", fecha(venc[0]), plazo.pronto ? "ambar" : void 0],
           ["Último pago", fecha(venc[venc.length - 1])],
-          ...hasta === 3 ? [["Sale de", `${cajaNombre}, ${formaEntrega(fd.get("metodo"))}`]] : [],
-          ["Solicitud tomada en el domicilio", enDomicilio() === null ? "Sin dato" : enDomicilio() ? "Sí" : "No", enDomicilio() === false ? "ambar" : void 0],
+          ["Solicitud tomada en el domicilio", enDomicilio() === null ? "Sin dato" : enDomicilio() ? "Sí" : "No"],
+          ["Domicilio", lineaDomicilio(domSol)[0], domSol?.estado === "VERIFICADO" ? void 0 : domSol?.estado === "NO_COINCIDE" ? "rojo" : "ambar"],
           ...ctrl.filas,
           ...m ? [
             ["Quedaría en la calle", `${fmt(m.capital + m.aprobado + s.monto)} de ${fmt(PARAM.tope_cliente)}`, pasa ? "ambar" : void 0],
@@ -1979,8 +2008,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
         creado: (/* @__PURE__ */ new Date()).toISOString(),
         cmd,
         solicitar: { prestamo_id: pr, cliente_id: cl, monto: s.monto, cuotas: s.cuotas, ...extraSolicitud },
-        aprobar: p.p_modo === "manual" ? { prestamo_id: pr, monto_aprobado: s.monto, cuotas: s.cuotas, modo: "manual", cuota: s.cuota, frecuencia: s.frecuencia, ...ctrl.aprobar } : { prestamo_id: pr, monto_aprobado: s.monto, cuotas: s.cuotas, modo: "frances", tasa: p.p_tasa_mensual, frecuencia: s.frecuencia, ...ctrl.aprobar },
-        entregar: p.p_modo === "manual" ? { prestamo_id: pr, instrumento_id: fd.get("caja"), metodo_entrega: fd.get("metodo"), primer_pago: p.p_primer_pago, dia_fijo: p.p_dia_fijo, ...ctrl.entregar } : { prestamo_id: pr, instrumento_id: fd.get("caja"), metodo_entrega: fd.get("metodo"), tasa: p.p_tasa_mensual, frecuencia: s.frecuencia, comision_envio: 0, ...ctrl.entregar }
+        aprobar: p.p_modo === "manual" ? { prestamo_id: pr, monto_aprobado: s.monto, cuotas: s.cuotas, modo: "manual", cuota: s.cuota, frecuencia: s.frecuencia, ...ctrl.aprobar } : { prestamo_id: pr, monto_aprobado: s.monto, cuotas: s.cuotas, modo: "frances", tasa: p.p_tasa_mensual, frecuencia: s.frecuencia, ...ctrl.aprobar }
       };
       guardarPendiente(pendiente);
       const listo = await ejecutarPendiente(pendiente);
@@ -1997,10 +2025,91 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
   atarFormaCuenta(form);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
-    seguir(3, form.querySelector("button[type=submit]"));
+    seguir(sol ? 2 : 3, form.querySelector("button[type=submit]"));
   });
   $("#solo-solicitud")?.addEventListener("click", (e) => seguir(1, e.currentTarget));
-  $("#solo-aprobar")?.addEventListener("click", (e) => seguir(2, e.currentTarget));
+}
+async function vistaVisitas() {
+  const [lista, clientes] = await Promise.all([leer(sb.rpc("visitas_pendientes")), nombresClientes()]);
+  const activos = [...clientes.values()].filter((c) => c.estado !== "inactivo").sort((a, b) => String(a.nombre ?? "").localeCompare(String(b.nombre ?? ""), "es"));
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Inicio</button></p>
+    <h2>Visitas al domicilio</h2>
+    <p class="pista">El domicilio se verifica en el primer crédito, en cada actualización de datos y cuando cambia la dirección. Sin domicilio verificado no se entrega.</p>
+    <h3>Para visitar${lista.length ? ` (${lista.length})` : ""}</h3>
+    ${lista.length === 0 ? `<p class="pista">No hay clientes esperando una visita.</p>` : `
+    <table><thead><tr><th>Cliente</th><th>Por</th><th class="n">Préstamo</th></tr></thead>
+    <tbody>${lista.map((v) => `<tr class="clic" data-cl="${esc(v.cliente_id)}">
+      <td>${esc(clientes.get(v.cliente_id)?.nombre ?? "-")}${v.estado === "NO_COINCIDE" ? ` <span class="t-rojo">(no coincide)</span>` : ""}</td>
+      <td>${esc(textoPorDomicilio({ por: v.por, desde: v.desde_el }))}</td>
+      <td class="n">${fmt(v.monto)} ${v.estado_prestamo === "aprobado" ? "aprobado" : "solicitado"}</td></tr>`).join("")}</tbody></table>`}
+    <h3>Otro cliente</h3>
+    <label>Nombre del cliente <input id="buscar" autocomplete="off" placeholder="Escribí el nombre o el apellido"></label>
+    <div id="encontrados"></div>`;
+  $("#volver").addEventListener("click", () => mostrar("inicio"));
+  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaCargarVisita(tr.dataset.cl, vistaVisitas).catch((err) => aviso(err.message, "error"))));
+  buscadorClientes($("#buscar"), $("#encontrados"), activos, (cl) => vistaCargarVisita(cl, vistaVisitas).catch((err) => aviso(err.message, "error")), {
+    sinHallados: () => `<p class="pista">No hay ningún cliente con ese nombre.</p>`
+  });
+}
+async function vistaCargarVisita(cl, volver) {
+  const [clientes, d, [ficha]] = await Promise.all([
+    nombresClientes(),
+    leerDomicilio(cl),
+    leer(sb.from("vista_ficha_contacto").select("direccion,barrio,ciudad,referencia").eq("cliente_id", cl)).catch(() => [null])
+  ]);
+  const nombre = clientes.get(cl)?.nombre ?? "(sin nombre)";
+  const f = ficha ?? {};
+  const declarado = [f.direccion, f.barrio, f.ciudad].filter(Boolean).join(", ");
+  const hoy = hoyNegocio();
+  const desde = d?.desde ? String(d.desde).slice(0, 10) : null;
+  const minimo = [desde, new Date((/* @__PURE__ */ new Date(`${hoy}T12:00:00`)).getTime() - 30 * 864e5).toISOString().slice(0, 10)].filter(Boolean).sort().pop();
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Volver</button></p>
+    <h2>Visita al domicilio</h2>
+    <div class="datos"><span>Cliente</span><span>${esc(nombre)}</span>
+      <span>Domicilio declarado</span><span>${esc(declarado || "-")}${f.referencia ? `<br><span class="pista">${esc(f.referencia)}</span>` : ""}</span></div>
+    ${htmlDomicilio(d, { boton: false })}
+    <form id="f-visita" novalidate>
+      <div class="fila"><label>Fecha de la visita <input type="date" name="fecha" value="${hoy}" max="${hoy}" min="${minimo}"></label>
+        <label>Quién fue <input name="responsable" maxlength="80" autocomplete="off"></label></div>
+      <fieldset class="opciones"><legend>¿El domicilio coincide con lo declarado?</legend>
+        <label><span><input type="radio" name="resultado" value="CONFIRMADO"> Sí, coincide</span></label>
+        <label><span><input type="radio" name="resultado" value="INCONSISTENTE"> No coincide</span></label></fieldset>
+      <label data-que-no hidden>Qué no coincide <input name="nota" maxlength="500" autocomplete="off"></label>
+      <p class="botones"><button type="button" class="secundario" id="cancelar">Cancelar</button>
+        <button type="submit">Guardar la visita</button></p>
+    </form>`;
+  const ir = () => Promise.resolve(volver()).catch((err) => aviso(err.message, "error"));
+  $("#volver").addEventListener("click", ir);
+  $("#cancelar").addEventListener("click", ir);
+  const form = $("#f-visita");
+  form.addEventListener("change", (e) => {
+    if (e.target.name === "resultado") form.querySelector("[data-que-no]").hidden = e.target.value !== "INCONSISTENTE";
+  });
+  formulario(form, "visita_registrar", (fd) => {
+    const fechaV = String(fd.get("fecha") ?? "");
+    const resp = String(fd.get("responsable") ?? "").trim();
+    const res = String(fd.get("resultado") ?? "");
+    const nota = String(fd.get("nota") ?? "").trim();
+    if (!fechaV) throw new Error("Falta la fecha de la visita.");
+    if (fechaV > hoy) throw new Error("La fecha de la visita no puede ser futura.");
+    if (resp.length < 3) throw new Error("Escribí quién fue a la visita.");
+    if (res !== "CONFIRMADO" && res !== "INCONSISTENTE") throw new Error("Elegí si el domicilio coincide o no con lo declarado.");
+    if (res === "INCONSISTENTE" && nota.length < MOTIVO_MIN) throw new Error(`Escribí qué no coincide con lo declarado (al menos ${MOTIVO_MIN} letras).`);
+    return { cliente_id: cl, fecha: fechaV, responsable: resp, resultado: res, ...res === "INCONSISTENTE" ? { nota } : {} };
+  }, () => ir(), (datos) => revisarAntes({
+    titulo: "¿Guardar esta visita?",
+    filas: [
+      ["Cliente", nombre],
+      ["Fecha", fecha(datos.fecha)],
+      ["Quién fue", datos.responsable],
+      ["Domicilio", RESULTADOS_VISITA[datos.resultado], datos.resultado === "CONFIRMADO" ? void 0 : "rojo"],
+      ...datos.nota ? [["Qué no coincide", datos.nota]] : []
+    ],
+    alertas: [[datos.resultado === "CONFIRMADO" ? "La visita queda registrada con tu nombre y no se puede borrar." : "Con un domicilio que no coincide no se entrega plata a este cliente hasta una visita nueva que lo confirme.", datos.resultado === "CONFIRMADO" ? "ambar" : "rojo"]],
+    confirmar: "Guardar"
+  }));
 }
 async function vistaClientes() {
   const [clientes, fichas, carpetas, firmas] = await Promise.all([
@@ -2520,6 +2629,7 @@ async function vistaFicha(cl, guardado) {
     ${falta.length ? `<p class="alerta a-rojo" id="ficha-falta">Ficha incompleta. Falta: ${esc(falta.join(", "))}. Tocá Editar datos para completarla.</p>` : ""}
     ${alertas.map((t) => `<p class="alerta a-ambar">${esc(t)}</p>`).join("")}
     <div id="aviso-firma"></div>
+    <div id="ficha-domicilio"></div>
     <p class="botones">
       ${tel ? `<a class="boton" data-contacto href="tel:${esc(tel)}">Llamar</a>` : ""}
       ${wa ? `<a class="boton" data-contacto href="${esc(wa)}" target="_blank" rel="noopener">WhatsApp</a>` : ""}
@@ -2559,6 +2669,12 @@ async function vistaFicha(cl, guardado) {
   seccionTildes(cl).catch((err) => {
     const lugar = $("#tildes-carpeta");
     if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron mostrar las tildes de la carpeta: ${esc(err.message)}</p>`;
+  });
+  leerDomicilio(cl).then((d) => {
+    const l = $("#ficha-domicilio");
+    if (!l || !l.isConnected) return;
+    l.innerHTML = `<h3>Domicilio</h3>${htmlDomicilio(d)}${d?.estado === "VERIFICADO" ? `<p><button type="button" class="secundario" data-cargar-visita>Cargar una visita al domicilio</button></p>` : ""}`;
+    l.querySelector("[data-cargar-visita]")?.addEventListener("click", () => vistaCargarVisita(cl, () => vistaFicha(cl)).catch((err) => aviso(err.message, "error")));
   });
   datosParaPrestar(cl).catch((err) => {
     const lugar = $("#otorg");
