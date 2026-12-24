@@ -1245,7 +1245,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.39";
+export const VERSION_APP = "0.40";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -2920,6 +2920,13 @@ async function vistaGastos(clave = "mes") {
   const titulo = clave === "todo" ? `Hasta el ${fechaCorta(hasta)}` : desde === hasta ? `El ${fechaCorta(hasta)}` : `Del ${fechaCorta(desde)} al ${fechaCorta(hasta)}`;
   const porCuenta = Array.isArray(g.por_cuenta) ? g.por_cuenta : [];
   const movs = Array.isArray(g.lista) ? g.lista : [];
+  const corregir = g.puede_corregir === true;
+  const detalle = (m) => {
+    if (m.es_correccion) {
+      return `Corrección del gasto del ${esc(fechaCorta(m.original_fecha))}${m.original_descripcion ? ` (${esc(m.original_descripcion)})` : ""}` + (m.tipo_correccion === "no_existio" ? " · el gasto no existió" : "") + (m.tipo_correccion === "reemplazo" ? ` · reemplazado por ${fmt(m.reemplazo_monto)}${m.reemplazo_descripcion ? ` (${esc(m.reemplazo_descripcion)})` : ""}` : "") + `<br><span class="pista">Motivo: ${esc(m.descripcion ?? "")}</span>`;
+    }
+    return `${esc(m.descripcion ?? "")}${m.motivo_fecha ? `<br><span class="pista">Cargado tarde: ${esc(m.motivo_fecha)}</span>` : ""}` + (m.es_reemplazo ? `<br><span class="pista">Reemplaza el gasto del ${esc(fechaCorta(m.reemplaza_fecha))} de ${fmt(m.reemplaza_monto)}</span>` : "") + (m.corregido ? `<br><span class="pista">Corregido${m.corregido_el ? ` el ${esc(fechaCorta(m.corregido_el))}` : ""}${m.corregido_por ? ` por ${esc(m.corregido_por)}` : ""}${m.corregido_motivo ? `: ${esc(m.corregido_motivo)}` : ""}</span>` : "");
+  };
   contenido.innerHTML = `<h2>Gastos</h2>
     ${g.puede_registrar ? `<form id="f-gasto" class="formulario">
       <label>Forma de pago ${selectForma()}</label>
@@ -2932,20 +2939,26 @@ async function vistaGastos(clave = "mes") {
       ${g.puede_fecha_anterior ? `<label>Fecha (hasta 7 días atrás)<input name="fecha" type="date" value="${esc(hoy)}" max="${esc(hoy)}" min="${esc(g.fecha_minima ?? "")}"></label>
       <label id="g-motivo-fecha" hidden>Por qué se carga tarde<input name="motivo_fecha" maxlength="300"></label>` : ""}
       <p class="botones"><button type="submit">Registrar el gasto</button></p></form>` : `<p class="pista" id="g-solo">Los gastos los registran solo el Administrador y el Supervisor.</p>`}
+    <div id="g-corregir"></div>
     <h3>Lo gastado</h3>
     <p class="botones" id="g-periodos">${PERIODOS.map(([k, t]) => `<button data-p="${k}" class="${k === clave ? "" : "secundario"}">${t}</button>`).join("")}</p>
     <p class="pista" id="g-rango">${esc(titulo)}</p>
     <div class="datos" id="g-totales"><span>Total</span><span id="g-total">${fmt(g.total ?? 0)}</span>
       ${porCuenta.map((c) => `<span>${esc(c.nombre)}</span><span>${fmt(c.monto)}</span>`).join("")}</div>
-    ${movs.length ? `<table id="g-lista"><thead><tr><th>Fecha</th><th>Cuenta</th><th>En qué</th><th>Caja</th><th class="n">Monto</th><th>Quién</th></tr></thead><tbody>
-      ${movs.map((m) => `<tr${m.corregido ? ' class="t-gris"' : ""}><td>${esc(fechaCorta(m.fecha))}</td><td>${esc(m.nombre_cuenta)}</td>
-        <td>${esc(m.descripcion ?? "")}${m.es_correccion ? " (corrección)" : m.corregido ? " (corregido)" : ""}${m.motivo_fecha ? `<br><span class="pista">Cargado tarde: ${esc(m.motivo_fecha)}</span>` : ""}</td>
-        <td>${esc(m.caja ?? "-")}</td><td class="n">${fmt(m.monto)}</td><td>${esc(m.quien ?? "-")}</td></tr>`).join("")}</tbody></table>
+    ${movs.length ? `<table id="g-lista"><thead><tr><th>Fecha</th><th>Cuenta</th><th>En qué</th><th>Caja</th><th class="n">Monto</th><th>Quién</th>${corregir ? "<th></th>" : ""}</tr></thead><tbody>
+      ${movs.map((m, i) => `<tr${m.corregido || m.es_correccion ? ' class="t-gris"' : ""}><td>${esc(fechaCorta(m.fecha))}</td><td>${esc(m.nombre_cuenta)}</td>
+        <td>${detalle(m)}</td>
+        <td>${esc(m.caja ?? "-")}</td><td class="n">${fmt(m.monto)}</td><td>${esc(m.quien ?? "-")}</td>
+        ${corregir ? `<td>${m.se_puede_corregir ? `<button type="button" class="secundario" data-corregir="${i}">Corregir</button>` : ""}</td>` : ""}</tr>`).join("")}</tbody></table>
       ${Number(g.movimientos ?? 0) > movs.length ? `<p class="pista">Se muestran los ${movs.length} más nuevos de ${fmt(g.movimientos)}.</p>` : ""}` : `<p class="pista" id="g-vacio">No hubo gastos en este período.</p>`}
-    <p class="pista">Un gasto mal cargado no se borra: lo corrige el Administrador con un movimiento contrario.</p>`;
+    <p class="pista">Un gasto mal cargado no se borra: ${corregir ? "con Corregir se anula entero, con fecha de hoy, y la plata vuelve a la caja de la que salió" : "lo corrige el Administrador, que lo anula entero con fecha de hoy"}${g.plazo_correccion_dias ? `, hasta ${esc(g.plazo_correccion_dias)} días después de cargado` : ""}. El gasto y su corrección quedan los dos en el libro.</p>`;
   contenido.querySelectorAll("#g-periodos button").forEach((b) => b.addEventListener("click", () => {
     aviso("");
     vistaGastos(b.dataset.p).catch((err) => aviso(err.message, "error"));
+  }));
+  contenido.querySelectorAll("button[data-corregir]").forEach((b) => b.addEventListener("click", () => {
+    aviso("");
+    abrirCorreccionGasto(movs[Number(b.dataset.corregir)], { cajaDe, lista, saldos, cuentas, nombreCuenta, clave, g });
   }));
   const form = $("#f-gasto");
   if (!form) return;
@@ -2955,11 +2968,12 @@ async function vistaGastos(clave = "mes") {
   });
   const inFecha = form.querySelector('input[name="fecha"]');
   const motivoFecha = $("#g-motivo-fecha");
-  if (inFecha) inFecha.addEventListener("change", () => {
+  const verFecha = () => {
     const tarde = inFecha.value && diasEntre(inFecha.value, hoy) > 3;
     motivoFecha.hidden = !tarde;
     motivoFecha.querySelector("input").required = tarde;
-  });
+  };
+  if (inFecha) inFecha.addEventListener("change", verFecha);
   formulario(form, "gasto_registrar", (fd) => {
     const cuenta = String(fd.get("cuenta") ?? "");
     if (!cuenta) throw new Error("Elegí en qué cuenta va el gasto.");
@@ -2993,6 +3007,106 @@ async function vistaGastos(clave = "mes") {
     const alertas = queda < 0 ? [["En esa caja no alcanza: la base no lo va a dejar pasar.", "rojo"]] : [];
     return revisarAntes({ titulo: "Revisá el gasto", filas, alertas, confirmar: "Registrar el gasto" });
   });
+}
+function abrirCorreccionGasto(m, { cajaDe, lista, saldos, cuentas, nombreCuenta, clave, g }) {
+  if (!m) return;
+  const hoy = g.hoy ?? hoyLocal();
+  const fechaOrig = String(m.fecha ?? "").slice(0, 10);
+  const fechaDef = fechaOrig >= (g.fecha_minima ?? hoy) && fechaOrig <= hoy ? fechaOrig : hoy;
+  const lugar = $("#g-corregir");
+  lugar.innerHTML = `<form id="f-corregir" class="formulario">
+    <h3>Corregir un gasto</h3>
+    <div class="datos" id="c-original"><span>Gasto del</span><span>${esc(fechaCorta(m.fecha))}</span>
+      <span>Cuenta</span><span>${esc(m.nombre_cuenta)}</span>
+      <span>En qué se gastó</span><span>${esc(m.descripcion ?? "")}</span>
+      <span>Salió de</span><span>${esc(m.caja ?? "Caja")}${m.forma ? `, ${esc(formaEntrega(m.forma))}` : ""}</span>
+      <span>Monto</span><span>${fmt(m.monto)}</span>
+      <span>Lo cargó</span><span>${esc(m.quien ?? "-")}</span></div>
+    <p class="pista">Se anula el gasto entero, con fecha de hoy, y los ${fmt(m.monto)} vuelven a ${esc(m.caja ?? "la caja")}. El gasto queda en el libro con su corrección al lado.${m.forma ? ` En el libro, la corrección lleva la forma del gasto que se anula (${esc(formaEntrega(m.forma))}): no dice cómo se devolvió la plata.` : ""}</p>
+    <fieldset id="c-tipo"><legend>¿Qué pasó con el gasto?</legend>
+      <label><input type="radio" name="tipo" value="no_existio"> No existió (se cargó de más o dos veces)</label>
+      <label><input type="radio" name="tipo" value="reemplazo"> Había un gasto, pero con otro monto, otra cuenta u otra caja</label></fieldset>
+    <fieldset id="c-reemplazo" hidden><legend>El gasto correcto (se registra junto con la corrección)</legend>
+      <label>Forma de pago ${selectForma("forma", m.forma ?? "efectivo")}</label>
+      <label>Sale de<select name="caja" data-saldo="si">${lista.map((c, i) => `<option value="${esc(c.id)}"${c.id === m.instrumento_id ? " selected" : ""}>${esc(c.nombre)} (hay ${fmt(saldos[i])})</option>`).join("")}</select></label>
+      <label>Cuenta<select name="r_cuenta">${cuentas.map((c) => `<option value="${esc(c.cuenta)}"${c.cuenta === m.cuenta ? " selected" : ""}>${esc(c.nombre)}</option>`).join("")}</select></label>
+      <label>Monto<input name="r_monto" inputmode="numeric" autocomplete="off" value="${esc(String(m.monto ?? ""))}"></label>
+      <label>En qué se gastó<input name="r_descripcion" maxlength="300" value="${esc(m.descripcion ?? "")}"></label>
+      <label>Fecha (hasta 7 días atrás)<input name="r_fecha" type="date" value="${esc(fechaDef)}" max="${esc(hoy)}" min="${esc(g.fecha_minima ?? "")}"></label>
+      <p class="pista">Cambiá lo que estaba mal. Si el gasto correcto no se puede registrar (por ejemplo, no alcanza la caja), no se corrige nada.</p></fieldset>
+    <label>Por qué se corrige<input name="motivo" required maxlength="300" minlength="10" placeholder="por ejemplo: se cargó dos veces"></label>
+    <p class="botones"><button type="button" class="secundario" id="c-cancelar">Cancelar</button><button type="submit">Corregir el gasto</button></p></form>`;
+  $("#c-cancelar").addEventListener("click", () => {
+    lugar.innerHTML = "";
+  });
+  const form = $("#f-corregir");
+  form.querySelectorAll('input[name="tipo"]').forEach((r) => r.addEventListener("change", () => {
+    $("#c-reemplazo").hidden = form.querySelector('input[name="tipo"]:checked')?.value !== "reemplazo";
+  }));
+  formulario(form, "gasto_corregir", (fd) => {
+    const tipo = String(fd.get("tipo") ?? "");
+    if (tipo !== "no_existio" && tipo !== "reemplazo") throw new Error("Elegí qué pasó con el gasto: no existió, o había un gasto con otros datos.");
+    const motivo = String(fd.get("motivo") ?? "").trim();
+    if (motivo.length < 10) throw new Error("Escribí por qué se corrige el gasto (10 letras como mínimo).");
+    const d = { evento_id: m.evento_id, motivo, tipo };
+    if (tipo === "reemplazo") {
+      const cuenta = String(fd.get("r_cuenta") ?? "");
+      const descripcion = String(fd.get("r_descripcion") ?? "").trim();
+      if (!cuenta) throw new Error("Elegí en qué cuenta va el gasto correcto.");
+      if (!descripcion) throw new Error("Escribí en qué se gastó el gasto correcto.");
+      if (cuenta === "5.2.10" && descripcion.length < 10) throw new Error("En Gastos varios, describí el gasto con 10 letras como mínimo.");
+      const instrumento_id = String(fd.get("caja") ?? "");
+      if (!instrumento_id) throw new Error("Elegí de qué caja sale el gasto correcto (ninguna admite esa forma de pago).");
+      const r = { instrumento_id, forma: String(fd.get("forma") ?? ""), cuenta, monto: montoDe(fd.get("r_monto")), descripcion };
+      const fecha2 = String(fd.get("r_fecha") ?? "");
+      if (fecha2 && fecha2 !== hoy) {
+        if (fecha2 > hoy) throw new Error("La fecha del gasto correcto no puede ser futura.");
+        r.fecha = fecha2;
+      }
+      if (r.instrumento_id === m.instrumento_id && r.forma === (m.forma ?? r.forma) && r.cuenta === m.cuenta && r.monto === Number(m.monto) && r.descripcion === (m.descripcion ?? "")) {
+        throw new Error("El gasto correcto es igual al que se corrige: cambiá lo que estaba mal.");
+      }
+      d.reemplazo = r;
+    }
+    return d;
+  }, () => vistaGastos(clave), (d) => {
+    const cajaO = cajaDe.get(m.instrumento_id);
+    const filas = [
+      ["Gasto del", fechaCorta(m.fecha)],
+      ["Cuenta", m.nombre_cuenta],
+      ["En qué se gastó", m.descripcion ?? ""],
+      ["Monto que vuelve", fmt(m.monto)],
+      ["Vuelve a", m.caja ?? "Caja"],
+      ["Qué pasó", d.tipo === "no_existio" ? "El gasto no existió" : "Había un gasto con otros datos"]
+    ];
+    if (m.forma) filas.push(["Forma del gasto que se anula", formaEntrega(m.forma)]);
+    const alertas = [["La corrección no se deshace y el gasto no se puede corregir otra vez.", "ambar"]];
+    if (m.forma) alertas.push([`La corrección lleva la forma del gasto que se anula (${formaEntrega(m.forma)}): no dice cómo se devolvió la plata. Si volvió por otra vía, eso es otro movimiento.`, "ambar"]);
+    if (d.tipo === "reemplazo") {
+      const cajaR = cajaDe.get(d.reemplazo.instrumento_id);
+      filas.push(
+        ["Gasto correcto", fmt(d.reemplazo.monto)],
+        ["Cuenta del correcto", nombreCuenta.get(d.reemplazo.cuenta) ?? d.reemplazo.cuenta],
+        ["En qué", d.reemplazo.descripcion],
+        ["Sale de", `${cajaR?.nombre ?? "Caja"}, ${formaEntrega(d.reemplazo.forma)}`]
+      );
+      if (d.reemplazo.fecha) filas.push(["Fecha del correcto", fechaCorta(d.reemplazo.fecha), "ambar"]);
+      const quedaO = Number(cajaO?.saldo ?? 0) + Number(m.monto) - (d.reemplazo.instrumento_id === m.instrumento_id ? d.reemplazo.monto : 0);
+      filas.push([`Queda en ${cajaO?.nombre ?? "la caja"}`, fmt(quedaO), quedaO < 0 ? "rojo" : void 0]);
+      if (quedaO < 0) alertas.push(["En esa caja no alcanza: la base no lo va a dejar pasar y no se corrige nada.", "rojo"]);
+      if (d.reemplazo.instrumento_id !== m.instrumento_id) {
+        const quedaR = Number(cajaR?.saldo ?? 0) - d.reemplazo.monto;
+        filas.push([`Queda en ${cajaR?.nombre ?? "la otra caja"}`, fmt(quedaR), quedaR < 0 ? "rojo" : void 0]);
+        if (quedaR < 0) alertas.push(["En esa caja no alcanza: la base no lo va a dejar pasar y no se corrige nada.", "rojo"]);
+      }
+      alertas.push(["Se anula el gasto y se registra el correcto juntos: si uno no pasa, no se guarda ninguno.", "ambar"]);
+    } else if (cajaO) {
+      filas.push(["Queda en la caja", fmt(Number(cajaO.saldo ?? 0) + Number(m.monto))]);
+    }
+    filas.push(["Fecha de la corrección", fechaCorta(hoy)], ["Motivo", d.motivo]);
+    return revisarAntes({ titulo: "Revisá la corrección", filas, alertas, confirmar: "Corregir el gasto" });
+  });
+  form.querySelector('input[name="motivo"]').focus();
 }
 const SENTIDO_DUENO = {
   "dueño_presta": "El dueño presta al negocio (entra)",
