@@ -419,6 +419,12 @@ const ESTADOS = {
 };
 const COBRABLES = ["vigente", "vencido", "en_negociacion"];
 const est = (e) => `<span class="estado e-${esc(e)}">${esc(ESTADOS[e] ?? e)}</span>`;
+const prestamosNoAlDia = (prs, excluir = null) => (prs ?? []).filter((p) => p.en_la_calle && p.prestamo_id !== excluir && (p.estado !== "vigente" || Number(p.dias_atraso) > 0));
+function textoNoAlDia(p) {
+  const atraso = Number(p.dias_atraso) > 0 ? `con ${fmt(p.dias_atraso)} días de atraso` : "sin días de atraso";
+  const porque = p.estado === "en_negociacion" ? " Mientras siga en negociación no cuenta como al día." : p.estado !== "vigente" ? ` Mientras siga ${String(ESTADOS[p.estado] ?? p.estado).toLowerCase()} no cuenta como al día.` : "";
+  return `El préstamo de ${fmt(p.monto)} está ${String(ESTADOS[p.estado] ?? p.estado).toLowerCase()}, ${atraso}.${porque}`;
+}
 const diaHoy = () => new Intl.DateTimeFormat("es-PY", { timeZone: "America/Asuncion", weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" }).format(/* @__PURE__ */ new Date());
 function listaInicio(filas, clientes, monto) {
   return `<table><tbody>${filas.map((p) => `<tr class="clic" data-pr="${p.prestamo_id}">
@@ -1185,7 +1191,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.32";
+export const VERSION_APP = "0.33";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -1339,7 +1345,15 @@ const ORDINAL = ["", "primer", "segundo", "tercer", "cuarto", "quinto", "sexto",
 const numeroPrestamo = (n) => ORDINAL[n] ? `Sería su ${ORDINAL[n]} préstamo` : `Sería su préstamo número ${n}`;
 async function leerCondicion(cl, monto = null, excluir = null) {
   const c = await leer(sb.rpc("condicion_solicitud", { p_cliente_id: cl, p_monto: monto || null, p_prestamo_id: excluir }));
-  return c && typeof c === "object" && !Array.isArray(c) ? c : null;
+  if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+  if ((c.frenos ?? []).some((x) => x.codigo === "PRESTAMO_NO_AL_DIA")) {
+    try {
+      c.no_al_dia_detalle = prestamosNoAlDia(await leer(sb.rpc("ficha_prestamos_cliente", { p_cliente_id: cl })), excluir);
+    } catch {
+      c.no_al_dia_detalle = null;
+    }
+  }
+  return c;
 }
 async function leerNotasSolicitud(pr) {
   const [n] = await leer(sb.rpc("notas_solicitud", { p_prestamo_id: pr }));
@@ -1348,11 +1362,12 @@ async function leerNotasSolicitud(pr) {
 function htmlCondicion(c) {
   if (!c) return `<p class="alerta a-ambar">No se pudo leer la condición del cliente. Si falta algo, la base lo dice al guardar.</p>`;
   const [titulo, color] = RESULTADO_CONDICION[c.resultado] ?? [c.resultado, "ambar"];
-  const lista = (xs, col) => (xs ?? []).map((x) => `<p class="alerta a-${col}">${esc(x.texto)}</p>`).join("");
+  const lista = (xs, col) => (xs ?? []).map((x) => `<p class="alerta a-${col}">${esc(x.texto)}</p>${x.codigo === "PRESTAMO_NO_AL_DIA" ? (c.no_al_dia_detalle ?? []).map((p) => `<p class="pista">${esc(textoNoAlDia(p))}</p>`).join("") : ""}`).join("");
+  const n = Number(c.numero_prestamo);
   const sePuede = !["NO_APTO", "NO_SE_PUEDE_SOLICITAR"].includes(c.resultado);
   return `<p class="alerta a-${color}"><strong>${esc(titulo)}</strong></p>
     <div class="datos">
-      <span>${esc(numeroPrestamo(Number(c.numero_prestamo)))}</span><span></span>
+      <span>${esc(numeroPrestamo(n))}${n > 1 ? `: ya recibió ${fmt(n - 1)}` : ""}</span><span></span>
       <span>Puede recibir sin autorización</span><span class="${sePuede && Number(c.maximo_sin_autorizacion) > 0 ? "t-verde" : "t-rojo"}">${fmt(c.maximo_sin_autorizacion)}</span>
       ${sePuede && c.maximo_con_autorizacion ? `<span>Con autorización del Administrador</span><span>hasta ${fmt(c.maximo_con_autorizacion)}</span>` : ""}
       <span>Capital en la calle</span><span>${fmt(Number(c.capital_en_la_calle) + Number(c.aprobado_sin_entregar))} de ${fmt(c.tope_cliente)}</span>
@@ -2364,12 +2379,14 @@ async function vistaFicha(cl, guardado) {
   const f = ficha ?? {};
   const r = res ?? {};
   const atraso = Number(r.dias_atraso_hoy ?? 0);
+  const noAlDia = prestamosNoAlDia(prestamos);
   const tel = soloDigitos(f.telefono || f.telefono2);
   const wa = linkWhatsApp(f.whatsapp || f.telefono);
   const [conCedula, conTelefono] = await Promise.all([nombresDe(f.cedula_repetida_con), nombresDe(f.telefono_repetido_con)]);
   const alertas = [
     conCedula.length ? `La misma cédula está cargada en: ${conCedula.join(", ")}. Revisá si es la misma persona antes de prestarle.` : "",
-    conTelefono.length ? `Comparte teléfono con: ${conTelefono.join(", ")}. Si es un familiar, está bien; si no, revisalo antes de prestarle.` : ""
+    conTelefono.length ? `Comparte teléfono con: ${conTelefono.join(", ")}. Si es un familiar, está bien; si no, revisalo antes de prestarle.` : "",
+    ...atraso > 0 ? [] : noAlDia.map((p) => `${textoNoAlDia(p)} Hasta que esté al día no se le da otro préstamo.`)
   ].filter(Boolean);
   const falta = f.ficha_version ? f.ficha_falta ?? [] : ["todos los datos obligatorios"];
   contenido.innerHTML = `
@@ -2378,7 +2395,7 @@ async function vistaFicha(cl, guardado) {
     <div class="datos">
       <span>Capital en la calle</span><span>${fmt(r.capital_en_la_calle)} de ${fmt(PARAM.tope_cliente)}</span>
       <span>Préstamos activos</span><span>${fmt(r.prestamos_activos)} de ${PARAM.max_prestamos}${r.prestamos_cerrados ? `, ${fmt(r.prestamos_cerrados)} cerrados` : ""}</span>
-      <span>Hoy</span><span>${atraso > 0 ? `<span class="estado e-vencido">${atraso} días de atraso</span>` : r.prestamos_activos ? `<span class="estado e-vigente">Al día</span>` : "Sin préstamos activos"}</span>
+      <span>Hoy</span><span>${atraso > 0 ? `<span class="estado e-vencido">${atraso} días de atraso</span>` : noAlDia.length ? `${est(noAlDia[0].estado)} No está al día` : r.prestamos_activos ? `<span class="estado e-vigente">Al día</span>` : "Sin préstamos activos"}</span>
       <span>Cómo paga</span><span>${r.pagos ? `${fmt(r.pagos)} pagos, ${fmt(r.pagos_con_atraso)} con atraso${r.pagos_anulados ? `, ${fmt(r.pagos_anulados)} anulados` : ""}. Último: ${fecha(r.ultimo_pago)}` : "Todavía no pagó nada"}</span>
       <span>Cliente desde</span><span>${fecha(cliente.fecha_alta)}</span>
     </div>

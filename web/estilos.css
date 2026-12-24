@@ -277,7 +277,7 @@ textarea {
     bottom: 0;
     z-index: 10;
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 0;
     background: #fff;
     border-top: 1px solid var(--borde);
@@ -293,8 +293,9 @@ textarea {
     border: 0;
     border-radius: 0;
     min-height: 58px;
-    padding: .2rem;
-    font-size: .78rem;
+    padding: .15rem .05rem;
+    font-size: .7rem;
+    line-height: 1.15;
     font-weight: 500;
   }
   nav button.activo {
@@ -560,6 +561,11 @@ ul.historial li .pista {
 }
 :root {
   --espacio-globo: 3.75rem;
+}
+@media (max-width: 640px) {
+  :root {
+    --espacio-globo: 0rem;
+  }
 }
 main {
   padding-bottom: var(--espacio-globo);
