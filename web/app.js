@@ -1131,7 +1131,9 @@ async function vistaCobros() {
       <ul class="cobros">${alDia.map((c) => htmlCobro(c, hoy)).join("")}</ul></section>` : ""}`;
   contenido.querySelectorAll("li.cobro").forEach((li) => {
     const pr = li.dataset.pr;
-    li.querySelectorAll("a[data-g]").forEach((a) => a.addEventListener("click", () => anotarGestion(pr, a.dataset.g, a.dataset.plantilla)));
+    li.querySelectorAll("a[data-g]").forEach((a) => a.addEventListener("click", (ev) => {
+      if (contactoPermitido(ev)) anotarGestion(pr, a.dataset.g, a.dataset.plantilla);
+    }));
     li.querySelectorAll("[data-ir], [data-ver]").forEach((b) => b.addEventListener("click", () => {
       marcarMenu("prestamos");
       vistaPrestamo(pr).catch((err) => aviso(err.message, "error"));
@@ -1183,7 +1185,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.31";
+export const VERSION_APP = "0.32";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -1940,11 +1942,15 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
   $("#solo-aprobar")?.addEventListener("click", (e) => seguir(2, e.currentTarget));
 }
 async function vistaClientes() {
-  const [clientes, fichas, carpetas] = await Promise.all([
+  const [clientes, fichas, carpetas, firmas] = await Promise.all([
     nombresClientes().then((m) => [...m.values()]),
     leer(sb.from("vista_ficha_contacto").select("cliente_id,ficha_completa")),
-    leer(sb.from("vista_ficha_carpeta").select("cliente_id,numero_carpeta"))
+    leer(sb.from("vista_ficha_carpeta").select("cliente_id,numero_carpeta")),
+    // datos-cliente: quien no tiene la firma del consentimiento (aviso sin freno). Si no se puede leer, no se muestra.
+    leer(sb.from("vista_clientes_consentimiento").select("cliente_id,nombre,firmado")).catch(() => null)
   ]);
+  const sinFirma = firmas ? firmas.filter((x) => !x.firmado) : [];
+  const faltaFirma = new Set(sinFirma.map((x) => x.cliente_id));
   const conCarpeta = new Set(carpetas.map((x) => x.cliente_id));
   const sinMes = new Set(carpetas.filter((x) => !esDivisionMes(x.numero_carpeta)).map((x) => x.cliente_id));
   const incompleta = new Set(fichas.filter((x) => !x.ficha_completa).map((x) => x.cliente_id));
@@ -1952,14 +1958,17 @@ async function vistaClientes() {
   contenido.innerHTML = `
     <h2>Clientes</h2>
     <p class="botones"><button id="nuevo-cliente">Nuevo cliente</button></p>
+    ${sinFirma.length ? `<details id="lista-sin-firma"><summary>Falta la firma del consentimiento: ${sinFirma.length} ${sinFirma.length === 1 ? "cliente" : "clientes"}</summary>
+      <p class="pista">No frena nada. Cuando el cliente firme la hoja y la guardes en su carpeta, anotala en su ficha.</p>
+      <ul>${sinFirma.map((x) => `<li class="clic" data-cl="${esc(x.cliente_id)}">${esc(x.nombre ?? "(sin nombre)")}</li>`).join("")}</ul></details>` : ""}
     ${clientes.length === 0 ? "<p>Todavía no hay clientes.</p>" : `
     <label>Buscar cliente <input id="buscar-cliente" autocomplete="off" placeholder="Escribí el nombre o el apellido"></label>
     <div id="sugeridos"></div>
     <table><thead><tr><th>Nombre</th><th>Estado</th></tr></thead><tbody>
-    ${clientes.map((c) => `<tr class="clic" data-cl="${esc(c.cliente_id)}"><td>${esc(c.nombre ?? "(sin nombre)")}${sinFicha(c.cliente_id) ? ` <span class="estado e-solicitado">ficha incompleta</span>` : ""}${conCarpeta.has(c.cliente_id) ? sinMes.has(c.cliente_id) ? ` <span class="estado e-solicitado">falta año y mes</span>` : "" : ` <span class="estado e-solicitado">sin carpeta</span>`}</td><td>${est(c.estado)}</td></tr>`).join("")}
+    ${clientes.map((c) => `<tr class="clic" data-cl="${esc(c.cliente_id)}"><td>${esc(c.nombre ?? "(sin nombre)")}${sinFicha(c.cliente_id) ? ` <span class="estado e-solicitado">ficha incompleta</span>` : ""}${conCarpeta.has(c.cliente_id) ? sinMes.has(c.cliente_id) ? ` <span class="estado e-solicitado">falta año y mes</span>` : "" : ` <span class="estado e-solicitado">sin carpeta</span>`}${faltaFirma.has(c.cliente_id) ? ` <span class="estado e-solicitado">falta firma</span>` : ""}</td><td>${est(c.estado)}</td></tr>`).join("")}
     </tbody></table>`}`;
   $("#nuevo-cliente").addEventListener("click", () => vistaAltaCliente().catch((err) => aviso(err.message, "error")));
-  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaFicha(tr.dataset.cl).catch((err) => aviso(err.message, "error"))));
+  contenido.querySelectorAll("tr.clic, #lista-sin-firma li.clic").forEach((tr) => tr.addEventListener("click", () => vistaFicha(tr.dataset.cl).catch((err) => aviso(err.message, "error"))));
   const caja = $("#buscar-cliente");
   if (caja) buscadorClientes(caja, $("#sugeridos"), clientes, (cl) => vistaFicha(cl).catch((err) => aviso(err.message, "error")), { conEstado: true });
 }
@@ -2009,6 +2018,26 @@ const CAMPOS_FICHA = GRUPOS_FICHA.flatMap(([, cs]) => cs);
 const GRUPOS_VER = GRUPOS_FICHA.map(([g, cs], i) => [g, i === 0 ? [["nombres", "Nombres (dato anterior)"], ...cs] : cs]);
 const NUMERICOS = ["cedula", "telefono", "telefono2", "telefono3", "telefono4", "telefono5", "whatsapp"];
 const soloDigitos = (t) => String(t ?? "").replace(/\D/g, "");
+const HORARIO_COBRANZA = "lunes a viernes de 8:00 a 18:00 y sábados de 8:00 a 12:00";
+function enHorarioCobranza(d = /* @__PURE__ */ new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Asuncion",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(d).map((x) => [x.type, x.value]));
+  const min = Number(p.hour) * 60 + Number(p.minute);
+  if (p.weekday === "Sun") return false;
+  if (p.weekday === "Sat") return min >= 480 && min <= 720;
+  return min >= 480 && min <= 1080;
+}
+function contactoPermitido(ev, d = /* @__PURE__ */ new Date()) {
+  if (enHorarioCobranza(d)) return true;
+  if (window.confirm(`Estás fuera del horario para contactar a clientes (${HORARIO_COBRANZA}, hora de Paraguay). La Defensa del Consumidor lo considera abusivo. ¿Abrir igual?`)) return true;
+  ev.preventDefault();
+  return false;
+}
 function linkWhatsApp(t) {
   let d = soloDigitos(t);
   if (!d) return null;
@@ -2251,6 +2280,73 @@ function avisoRenovacion(d) {
   if (vence <= hoy || vence > sumarDias(hoy, 15)) return "";
   return `<p class="alerta a-ambar">Toca renovar los documentos: la revisión vence el ${fecha(vence)} (cada ${PARAM.meses_revision} meses). Guardá la copia nueva de la cédula y revisá con el cliente identidad, domicilio y trabajo o negocio.</p>`;
 }
+const PEDIDOS_DATOS = { VER: "Ver sus datos", CORREGIR: "Corregir un dato", EXPORTAR: "Llevarse una copia", BAJA: "Darse de baja", OTRO: "Otro pedido" };
+const tituloCampo = (k) => (CAMPOS_FICHA.find(([c]) => c === k) ?? [k, k])[1];
+async function seccionDatosCliente(cl, historial) {
+  const lugar = $("#datos-cliente");
+  const avisoFirma = $("#aviso-firma");
+  if (!lugar) return;
+  const [[k], cambios, pedidos] = await Promise.all([
+    leer(sb.from("vista_consentimiento").select("accion,texto_version,fecha").eq("cliente_id", cl)),
+    leer(sb.from("vista_ficha_historial").select("ficha_version,creado_en,motivo,campos,identidad,rol").eq("cliente_id", cl).order("ficha_version", { ascending: false })),
+    leer(sb.from("vista_pedidos_datos").select("*").eq("cliente_id", cl).order("creado_en", { ascending: false }))
+  ]);
+  const firmado = k?.accion === "FIRMADO";
+  if (!lugar.isConnected) return;
+  if (avisoFirma) avisoFirma.innerHTML = firmado ? "" : `<p class="alerta a-ambar" id="falta-firma">Falta la firma del consentimiento para usar sus datos${k?.accion === "REVOCADO" ? ` (lo retiró el ${fecha(k.fecha)})` : ""}. No frena nada; anotala abajo, en Datos del cliente, cuando la tengas en la carpeta.</p>`;
+  const porVersion = new Map(historial.map((h) => [h.ficha_version, h]));
+  const hoy = hoyNegocio();
+  lugar.innerHTML = `
+    <p><strong>Consentimiento:</strong> ${firmado ? `firmado (texto ${esc(k.texto_version)}, ${fecha(k.fecha)}). La hoja está en la carpeta.` : k?.accion === "REVOCADO" ? `lo retiró el ${fecha(k.fecha)}.` : "falta la firma."}</p>
+    <form id="f-consentimiento" class="f-chica">
+      ${firmado ? `<strong>Anotar que retiró el consentimiento</strong>
+        <input type="hidden" name="accion" value="REVOCADO">
+        <div class="fila"><label>Fecha <input type="date" name="fecha" max="${hoy}" value="${hoy}" required></label></div>
+        <label>Cómo lo pidió <input name="nota" maxlength="300" required autocomplete="off" placeholder="Por ejemplo: lo pidió por WhatsApp"></label>
+        <div class="botones"><button type="submit" class="secundario">Anotar el retiro</button></div>` : `<strong>Anotar la hoja firmada</strong>
+        <input type="hidden" name="accion" value="FIRMADO">
+        <div class="fila"><label>Versión del texto <input name="texto_version" maxlength="20" value="v1" required></label>
+        <label>Fecha de la firma <input type="date" name="fecha" max="${hoy}" value="${hoy}" required></label></div>
+        <div class="botones"><button type="submit">Anotar la hoja firmada</button></div>`}
+    </form>
+    <details id="historial-ficha"><summary>Cambios en los datos (${cambios.length} ${cambios.length === 1 ? "versión" : "versiones"})</summary>
+      <ul class="historial">${cambios.map((h) => {
+    const v = porVersion.get(h.ficha_version) ?? {};
+    return `<li><strong>Versión ${h.ficha_version}</strong>, ${esc(fechaHora(h.creado_en))}${h.rol ? ` (${esc(h.rol)})` : ""}
+          ${h.ficha_version === 1 ? "<br>Alta del cliente." : h.motivo ? `<br>Motivo: ${esc(h.motivo)}<br>Cambió: ${esc((h.campos ?? []).map(tituloCampo).join(", "))}${h.identidad ? " (identidad)" : ""}` : "<br>Sin motivo (cambio de antes de esta versión)."}
+          ${v.anonimizado_en ? "<br>(datos borrados)" : v.telefono || v.direccion ? `<br><span class="pista">Teléfono ${esc(v.telefono ?? "-")}; dirección ${esc(v.direccion ?? "-")}</span>` : ""}</li>`;
+  }).join("")}</ul></details>
+    <h4>Pedidos del cliente sobre sus datos</h4>
+    ${pedidos.length ? `<ul class="historial" id="pedidos-datos">${pedidos.map((p) => `<li data-pedido="${esc(p.pedido_id)}"><strong>${esc(PEDIDOS_DATOS[p.tipo] ?? p.tipo)}</strong>, pedido el ${fecha(p.fecha_pedido)}${p.detalle ? `: ${esc(p.detalle)}` : ""}
+      ${p.resultado ? `<br>${p.resultado === "HECHO" ? "Hecho" : "No se hizo"} el ${fecha(p.fecha_respuesta)}: ${esc(p.respuesta)}` : `<br><span class="t-ambar">Sin responder hace ${fmt(p.dias_sin_responder)} ${Number(p.dias_sin_responder) === 1 ? "día" : "días"}.</span>
+        <form class="f-respuesta f-chica"><label>Qué se hizo <input name="detalle" maxlength="500" required autocomplete="off"></label>
+          <div class="botones"><button type="submit" name="resultado" value="HECHO">Hecho</button>
+          <button type="submit" name="resultado" value="RECHAZADO" class="secundario">No se hizo</button></div>
+          ${p.tipo === "BAJA" ? `<p class="pista">La baja la responde el Administrador y solo si el cliente no debe nada. Borrar sus datos se hace junto con el borrado por plazo de guarda.</p>` : ""}</form>`}</li>`).join("")}</ul>` : `<p class="pista">Sin pedidos.</p>`}
+    <form id="f-pedido" class="f-chica"><strong>Anotar un pedido</strong>
+      <div class="fila"><label>Qué pidió <select name="tipo">${Object.entries(PEDIDOS_DATOS).map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select></label>
+      <label>Fecha <input type="date" name="fecha" max="${hoy}" min="${sumarDias(hoy, -30)}" value="${hoy}" required></label></div>
+      <label>Detalle <input name="detalle" maxlength="500" autocomplete="off" placeholder="Para corregir u otro pedido: qué pidió"></label>
+      <div class="botones"><button type="submit" class="secundario">Anotar el pedido</button></div></form>`;
+  const recargar = () => vistaFicha(cl);
+  formulario(lugar.querySelector("#f-consentimiento"), "consentimiento_registrar", (fd) => {
+    const d = { cliente_id: cl, accion: String(fd.get("accion")), fecha: String(fd.get("fecha")) };
+    if (d.accion === "FIRMADO") d.texto_version = String(fd.get("texto_version") ?? "").trim();
+    else d.nota = String(fd.get("nota") ?? "").trim();
+    return d;
+  }, recargar);
+  formulario(lugar.querySelector("#f-pedido"), "pedido_datos_registrar", (fd) => {
+    const det = String(fd.get("detalle") ?? "").trim();
+    return { pedido_id: crypto.randomUUID(), cliente_id: cl, tipo: String(fd.get("tipo")), fecha: String(fd.get("fecha")), ...det ? { detalle: det } : {} };
+  }, recargar);
+  lugar.querySelectorAll("li[data-pedido] form.f-respuesta").forEach((f) => {
+    let resultado = "HECHO";
+    f.querySelectorAll("button[name=resultado]").forEach((b) => b.addEventListener("click", () => {
+      resultado = b.value;
+    }));
+    formulario(f, "pedido_datos_responder", (fd) => ({ pedido_id: f.closest("li").dataset.pedido, resultado, detalle: String(fd.get("detalle") ?? "").trim() }), recargar);
+  });
+}
 async function vistaFicha(cl, guardado) {
   const [[cliente], [ficha], [res], prestamos, pagos, historial, [carpeta]] = await Promise.all([
     leer(sb.from("vista_clientes").select("cliente_id,nombre,estado,fecha_alta").eq("cliente_id", cl)),
@@ -2288,9 +2384,10 @@ async function vistaFicha(cl, guardado) {
     </div>
     ${falta.length ? `<p class="alerta a-rojo" id="ficha-falta">Ficha incompleta. Falta: ${esc(falta.join(", "))}. Tocá Editar datos para completarla.</p>` : ""}
     ${alertas.map((t) => `<p class="alerta a-ambar">${esc(t)}</p>`).join("")}
+    <div id="aviso-firma"></div>
     <p class="botones">
-      ${tel ? `<a class="boton" href="tel:${esc(tel)}">Llamar</a>` : ""}
-      ${wa ? `<a class="boton" href="${esc(wa)}" target="_blank" rel="noopener">WhatsApp</a>` : ""}
+      ${tel ? `<a class="boton" data-contacto href="tel:${esc(tel)}">Llamar</a>` : ""}
+      ${wa ? `<a class="boton" data-contacto href="${esc(wa)}" target="_blank" rel="noopener">WhatsApp</a>` : ""}
       <button class="secundario" id="editar">Editar datos</button>
       ${cliente.estado !== "inactivo" ? `<button class="secundario" id="nuevo-prestamo">Nueva solicitud</button>` : ""}
     </p>
@@ -2313,19 +2410,22 @@ async function vistaFicha(cl, guardado) {
     <table><thead><tr><th>Fecha</th><th class="n">Importe</th><th></th></tr></thead><tbody>
     ${pagos.map((p) => `<tr${p.anulado ? ' class="anulado"' : ""}><td>${fecha(p.fecha_pago)}</td><td class="n">${p.anulado ? `<s>${fmt(p.importe)}</s>` : fmt(p.importe)}</td><td>${p.anulado ? "anulado" : p.con_atraso ? "con atraso" : "a tiempo"}</td></tr>`).join("")}
     </tbody></table>`}
-    ${historial.length > 1 ? `<details><summary>Cambios en los datos (${historial.length} versiones)</summary>
-      <table><thead><tr><th>Versión</th><th>Fecha</th><th>Teléfono</th><th>Dirección</th></tr></thead><tbody>
-      ${historial.map((h) => `<tr><td>${h.ficha_version}</td><td>${fecha(h.creado_en)}</td><td>${h.anonimizado_en ? "(borrado)" : esc(h.telefono ?? "-")}</td><td>${h.anonimizado_en ? "(borrado)" : esc(h.direccion ?? "-")}</td></tr>`).join("")}
-      </tbody></table></details>` : ""}`;
+    <h3>Datos del cliente</h3>
+    <div id="datos-cliente"><p class="pista">Leyendo…</p></div>`;
   if (guardado) avisoGuardado(guardado);
   $("#volver").addEventListener("click", () => vistaClientes().catch((err) => aviso(err.message, "error")));
   seccionCarpeta(cl, carpeta);
+  seccionDatosCliente(cl, historial).catch((err) => {
+    const lugar = $("#datos-cliente");
+    if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron mostrar los datos del cliente: ${esc(err.message)}</p>`;
+  });
   datosParaPrestar(cl).catch((err) => {
     const lugar = $("#otorg");
     if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron mostrar los datos para prestar: ${esc(err.message)}</p>`;
   });
   contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaPrestamo(tr.dataset.pr).catch((err) => aviso(err.message, "error"))));
   $("#nuevo-prestamo")?.addEventListener("click", () => vistaSolicitud(cl).catch((err) => aviso(err.message, "error")));
+  contenido.querySelectorAll("a[data-contacto]").forEach((a) => a.addEventListener("click", (ev) => contactoPermitido(ev)));
   $("#editar").addEventListener("click", () => {
     const ed = $("#edicion");
     ed.hidden = false;
@@ -2339,6 +2439,8 @@ async function vistaFicha(cl, guardado) {
     for (const k of NUMERICOS) if (g[k]) g[k] = soloDigitos(g[k]);
     const fijo = Boolean(f.canal_captacion);
     ed.innerHTML = `<form id="f-ficha"><strong>Editar datos</strong>${formularioFicha(g, fijo)}
+      ${f.ficha_version ? `<label>Motivo del cambio <input name="motivo" maxlength="300" autocomplete="off" placeholder="Por ejemplo: el cliente cambió de teléfono"></label>
+      <p class="pista">Queda en el historial con tu usuario y la fecha. Nombres, apellidos, cédula y fecha de nacimiento ya cargados los corrige solo el Administrador.</p>` : ""}
       <div><button type="submit">Guardar</button> <button type="button" class="secundario" id="cancelar">Cancelar</button></div></form>`;
     $("#cancelar").addEventListener("click", () => {
       ed.hidden = true;
@@ -2348,7 +2450,11 @@ async function vistaFicha(cl, guardado) {
     formulario(
       $("#f-ficha"),
       "ficha_guardar",
-      (fd) => ({ cliente_id: cl, ...datosFicha(fd, fijo ? { canal_captacion: f.canal_captacion, canal_descripcion: f.canal_descripcion ?? "" } : {}) }),
+      (fd) => ({
+        cliente_id: cl,
+        ...datosFicha(fd, fijo ? { canal_captacion: f.canal_captacion, canal_descripcion: f.canal_descripcion ?? "" } : {}),
+        ...String(fd.get("motivo") ?? "").trim() ? { motivo: String(fd.get("motivo")).trim() } : {}
+      }),
       (resultado) => vistaFicha(cl, resultado)
     );
     ed.scrollIntoView({ block: "nearest" });
