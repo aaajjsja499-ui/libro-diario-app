@@ -10,6 +10,9 @@
 </head>
 <body>
   <header>
+    <button id="abrir-menu" class="hamburguesa" type="button" aria-label="Abrir el menú" aria-expanded="false" aria-controls="cajon" hidden>
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
     <h1>Libro Diario <span class="marca">prueba</span></h1>
     <nav id="menu" hidden>
       <button data-vista="inicio">Inicio</button>
@@ -19,8 +22,33 @@
       <button data-vista="caja">Cuentas</button>
       <button data-vista="copia">Copia del día</button>
     </nav>
-    <button id="salir" class="salir" hidden>Salir</button>
   </header>
+  <div id="cajon" hidden>
+    <div class="cajon-fondo" data-cerrar></div>
+    <aside class="cajon-panel" role="dialog" aria-modal="true" aria-label="Menú">
+      <div class="cajon-cabeza"><strong>Libro Diario</strong>
+        <button type="button" class="cajon-x" data-cerrar aria-label="Cerrar el menú"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+      <nav class="cajon-grupos">
+        <p class="cajon-titulo">Cobranza</p>
+        <button type="button" data-ir="cobros">Cobros de hoy</button>
+        <button type="button" id="i-cobrado">Lo cobrado</button>
+        <button type="button" id="i-mora">Ajustes de mora</button>
+        <button type="button" id="i-visitas">Visitas al domicilio</button>
+        <p class="cajon-titulo">Préstamos y clientes</p>
+        <button type="button" data-ir="solicitud">Nueva solicitud</button>
+        <button type="button" data-ir="prestamos">Préstamos</button>
+        <button type="button" data-ir="clientes">Clientes</button>
+        <button type="button" data-ir="alta">Nuevo cliente</button>
+        <p class="cajon-titulo">Dinero</p>
+        <button type="button" data-ir="caja">Cuentas</button>
+        <button type="button" id="i-gastos">Gastos</button>
+        <p class="cajon-titulo">Administración</p>
+        <button type="button" data-ir="copia">Copia del día</button>
+      </nav>
+      <div class="cajon-pie"><span id="version-menu" class="pista"></span>
+        <button id="salir" class="salir" type="button" hidden>Salir</button></div>
+    </aside>
+  </div>
   <div id="aviso" role="status" hidden></div>
   <main id="contenido"></main>
   <footer>Datos de prueba. No cargar datos reales.</footer>

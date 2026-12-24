@@ -486,64 +486,92 @@ function listaInicio(filas, clientes, monto) {
     <td>${esc(clientes.get(p.cliente_id)?.nombre ?? "-")}</td><td class="n">${fmt(monto(p))}</td></tr>`).join("")}</tbody></table>`;
 }
 async function vistaInicio() {
-  const [prestamos, clientes, lista, vencen] = await Promise.all([
+  const [prestamos, clientes, lista, vencen, cobros] = await Promise.all([
     leer(sb.from("proyecciones_prestamo").select("prestamo_id,cliente_id,estado,monto_solicitado,monto_aprobado,actualizado_en").order("actualizado_en", { ascending: false })),
     nombresClientes(),
     cajas(),
-    leer(sb.rpc("aprobados_por_entregar")).catch(() => [])
+    leer(sb.rpc("aprobados_por_entregar")).catch(() => []),
     // v0.13: cuantos dias le quedan a cada aprobacion
+    leer(sb.rpc("cobros_de_hoy")).catch(() => null)
+    // v0.43: si no se puede leer, el inicio sale igual sin esas cifras
   ]);
   const diasDe = new Map((Array.isArray(vencen) ? vencen : []).map((v) => [v.prestamo_id, v]));
   const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
+  const totalCaja = saldos.reduce((s, x) => s + Number(x ?? 0), 0);
   const porAprobar = prestamos.filter((p) => p.estado === "solicitado");
   const porEntregar = prestamos.filter((p) => p.estado === "aprobado");
   const activos = prestamos.filter((p) => COBRABLES.includes(p.estado)).length;
   const nClientes = [...clientes.values()].filter((c) => c.estado !== "inactivo").length;
-  contenido.innerHTML = `
-    <h2>Inicio</h2>
-    <p class="pista hoy">${esc(diaHoy())}</p>
-    <p class="botones"><button id="i-prestamo">Nueva solicitud</button>
-      <button id="i-cliente" class="secundario">Nuevo cliente</button>
-      <button id="i-cobros" class="secundario">Cobros de hoy</button>
-      <button id="i-mora" class="secundario">Ajustes de mora</button>
-      <button id="i-cobrado" class="secundario">Lo cobrado</button>
-      <button id="i-gastos" class="secundario">Gastos</button>
-      <button id="i-visitas" class="secundario">Visitas al domicilio</button></p>
-    <section class="inicio-bloque" id="i-aprobar"><h3>Esperan tu aprobación${porAprobar.length ? ` (${porAprobar.length})` : ""}</h3>
-      ${porAprobar.length ? listaInicio(porAprobar, clientes, (p) => p.monto_solicitado) : '<p class="pista">No hay solicitudes esperando.</p>'}</section>
-    <section class="inicio-bloque" id="i-entregar"><h3>Aprobados, falta entregar${porEntregar.length ? ` (${porEntregar.length})` : ""}</h3>
-      ${porEntregar.length ? `<table><tbody>${porEntregar.map((p) => {
+  const filasCobro = Array.isArray(cobros) ? cobros : [];
+  const atrasados = filasCobro.filter((c) => Number(c.dias_atraso) > 0);
+  const vencenHoy = filasCobro.filter((c) => Number(c.dias_atraso) <= 0 && Number(c.vence_hoy) > 0);
+  const aCobrar = [...atrasados, ...vencenHoy];
+  const montoHoy = aCobrar.reduce((s, c) => s + aPagarHoy(c), 0);
+  const nombre = (p) => esc(clientes.get(p.cliente_id)?.nombre ?? "-");
+  const diasTxt = (d) => d === null ? "" : d < 0 ? "vencida" : d === 0 ? "vence hoy" : `quedan ${d} ${d === 1 ? "día" : "días"}`;
+  const diasPr = (p) => {
     const v = diasDe.get(p.prestamo_id);
-    const d = v ? Number(v.dias_restantes) : null;
-    return `<tr class="clic" data-pr="${p.prestamo_id}"><td>${esc(clientes.get(p.cliente_id)?.nombre ?? "-")}</td>
-          <td class="n">${fmt(p.monto_aprobado ?? p.monto_solicitado)}</td>
-          <td class="n${d !== null && d <= 5 ? " t-ambar" : ""}">${d === null ? "" : d < 0 ? "vencida" : d === 0 ? "vence hoy" : `quedan ${d} ${d === 1 ? "día" : "días"}`}</td></tr>`;
-  }).join("")}</tbody></table>
-      <p class="pista">Una aprobación vence a los ${PARAM.dias_aprobacion} días si no se entrega.</p>` : '<p class="pista">No hay préstamos esperando la entrega.</p>'}</section>
-    <section class="inicio-bloque" id="i-caja"><h3>Caja</h3>
-      <table><tbody>${lista.map((c, i) => `<tr><td>${esc(c.nombre)}</td><td class="n">${fmt(saldos[i])}</td></tr>`).join("")}</tbody></table></section>
-    <p class="pista version">Versión de la app: ${VERSION_APP}</p>
-    <p class="pista" id="i-cuentas">${activos} ${activos === 1 ? "préstamo activo" : "préstamos activos"} y ${nClientes} ${nClientes === 1 ? "cliente" : "clientes"}.</p>`;
+    return v ? Number(v.dias_restantes) : null;
+  };
+  const masCerca = porEntregar.map(diasPr).filter((d) => d !== null).sort((x, y) => x - y)[0] ?? null;
+  const cifra = (t, v, extra = "") => `<div class="cifra${extra}"><span class="titulo-dato">${t}</span><span class="valor">${v}</span></div>`;
+  const tarea = (id, titulo, detalle, boton, idBoton, filas = "", ambar = false) => `<section class="tarea" id="${id}">
+      <div class="tarea-fila"><div class="tarea-texto"><strong>${titulo}</strong><span class="pista${ambar ? " t-ambar" : ""}">${detalle}</span></div>
+        ${boton ? `<button type="button" class="secundario" id="${idBoton}">${boton}</button>` : ""}</div>${filas}</section>`;
+  const filasDe = (l, monto, extra = () => "") => `<table class="tarea-lista"><tbody>${l.map((p) => `<tr class="clic" data-pr="${p.prestamo_id}">
+      <td>${nombre(p)}</td><td class="n">${fmt(monto(p))}</td>${extra(p)}</tr>`).join("")}</tbody></table>`;
+  const cobrosTxt = cobros === null ? "No se pudo leer la lista. Abrila para verla." : aCobrar.length ? `${aCobrar.length} ${aCobrar.length === 1 ? "cuota" : "cuotas"}${atrasados.length ? `, ${atrasados.length} ${atrasados.length === 1 ? "atrasada" : "atrasadas"}` : ""}` : "Nada para cobrar hoy.";
+  contenido.innerHTML = `
+    <section class="inicio-caja" id="i-caja">
+      <p class="hoy">${esc(diaHoy())}</p>
+      <p class="titulo-dato">Total en caja</p>
+      <p class="caja-total">${fmt(totalCaja)}</p>
+      <p class="caja-detalle">${lista.map((c, i) => `<span>${esc(c.nombre)} ${fmt(saldos[i])}</span>`).join("")}</p>
+    </section>
+    <h2 class="solo-lector">Inicio</h2>
+    <div class="cifras">
+      ${cifra("Cobrar hoy", cobros === null ? "-" : fmt(montoHoy))}
+      ${cifra("Atrasados", cobros === null ? "-" : String(atrasados.length), atrasados.length ? " c-ambar" : "")}
+      ${cifra("Activos", String(activos))}
+    </div>
+    <h3>Para hacer</h3>
+    <div class="tareas">
+      ${tarea("i-hoy", "Cobros de hoy", cobrosTxt, aCobrar.length || cobros === null ? "Cobrar" : "Ver", "i-cobros", "", atrasados.length > 0)}
+      ${porAprobar.length ? tarea(
+    "i-aprobar",
+    `Esperan tu aprobación (${porAprobar.length})`,
+    `${fmt(porAprobar.reduce((s, p) => s + Number(p.monto_solicitado ?? 0), 0))} pedidos`,
+    "Revisar",
+    "i-revisar",
+    filasDe(porAprobar, (p) => p.monto_solicitado)
+  ) : ""}
+      ${porEntregar.length ? tarea(
+    "i-entregar",
+    `Aprobados, falta entregar (${porEntregar.length})`,
+    `${masCerca === null ? "" : `La más próxima: ${diasTxt(masCerca)}. `}Una aprobación vence a los ${PARAM.dias_aprobacion} días si no se entrega.`,
+    "",
+    "",
+    filasDe(porEntregar, (p) => p.monto_aprobado ?? p.monto_solicitado, (p) => {
+      const d = diasPr(p);
+      return `<td class="n${d !== null && d <= 5 ? " t-ambar" : ""}">${diasTxt(d)}</td>`;
+    }),
+    masCerca !== null && masCerca <= 5
+  ) : ""}
+      ${porAprobar.length || porEntregar.length ? "" : `<p class="pista">No hay solicitudes esperando ni préstamos esperando la entrega.</p>`}
+    </div>
+    <h3>Crear</h3>
+    <div class="crear"><button type="button" id="i-prestamo">Nueva solicitud</button>
+      <button type="button" id="i-cliente" class="secundario">Nuevo cliente</button></div>
+    <p class="pista pie-inicio"><span id="i-cuentas">${activos} ${activos === 1 ? "préstamo activo" : "préstamos activos"} y ${nClientes} ${nClientes === 1 ? "cliente" : "clientes"}.</span>
+      <span class="version">Versión de la app: ${VERSION_APP}</span></p>`;
   $("#i-prestamo").addEventListener("click", () => {
     marcarMenu("prestamos");
     vistaSolicitud().catch((err) => aviso(err.message, "error"));
   });
   $("#i-cobros").addEventListener("click", () => mostrar("cobros"));
-  $("#i-mora").addEventListener("click", () => {
-    marcarMenu("inicio");
-    vistaAjustesMora().catch((err) => aviso(err.message, "error"));
-  });
-  $("#i-cobrado").addEventListener("click", () => {
-    marcarMenu("inicio");
-    vistaLoCobrado().catch((err) => aviso(err.message, "error"));
-  });
-  $("#i-gastos").addEventListener("click", () => {
-    marcarMenu("inicio");
-    vistaGastos().catch((err) => aviso(err.message, "error"));
-  });
-  $("#i-visitas").addEventListener("click", () => {
-    marcarMenu("inicio");
-    vistaVisitas().catch((err) => aviso(err.message, "error"));
+  $("#i-revisar")?.addEventListener("click", () => {
+    marcarMenu("prestamos");
+    vistaSolicitudesPorAprobar().catch((err) => aviso(err.message, "error"));
   });
   $("#i-cliente").addEventListener("click", () => {
     marcarMenu("clientes");
@@ -1245,7 +1273,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.40";
+export const VERSION_APP = "0.43";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -3501,6 +3529,8 @@ function mostrarCopia(res, orden) {
 function vistaIngreso() {
   $("#menu").hidden = true;
   $("#salir").hidden = true;
+  $("#abrir-menu").hidden = true;
+  cerrarCajon(false);
   contenido.innerHTML = `
     <h2>Ingresar</h2>
     <form id="f-ingreso">
@@ -3571,12 +3601,70 @@ async function mostrar(nombre) {
 function entrar() {
   $("#menu").hidden = false;
   $("#salir").hidden = false;
+  $("#abrir-menu").hidden = false;
   mostrar("inicio");
 }
 document.querySelectorAll("#menu button[data-vista]").forEach((b) => b.addEventListener("click", () => {
   aviso("");
   mostrar(b.dataset.vista);
 }));
+const ACCIONES_MENU = {
+  cobros: () => mostrar("cobros"),
+  prestamos: () => mostrar("prestamos"),
+  clientes: () => mostrar("clientes"),
+  caja: () => mostrar("caja"),
+  copia: () => mostrar("copia"),
+  solicitud: () => {
+    marcarMenu("prestamos");
+    return vistaSolicitud();
+  },
+  alta: () => {
+    marcarMenu("clientes");
+    return vistaAltaCliente();
+  },
+  "i-cobrado": () => {
+    marcarMenu("inicio");
+    return vistaLoCobrado();
+  },
+  "i-mora": () => {
+    marcarMenu("inicio");
+    return vistaAjustesMora();
+  },
+  "i-gastos": () => {
+    marcarMenu("inicio");
+    return vistaGastos();
+  },
+  "i-visitas": () => {
+    marcarMenu("inicio");
+    return vistaVisitas();
+  }
+};
+function abrirCajon() {
+  $("#cajon").hidden = false;
+  $("#abrir-menu").setAttribute("aria-expanded", "true");
+  $("#version-menu").textContent = `Versión ${VERSION_APP}`;
+  $("#cajon .cajon-grupos button")?.focus();
+}
+function cerrarCajon(devolverFoco = true) {
+  if ($("#cajon").hidden) return;
+  $("#cajon").hidden = true;
+  $("#abrir-menu").setAttribute("aria-expanded", "false");
+  if (devolverFoco && !$("#abrir-menu").hidden) $("#abrir-menu").focus();
+}
+$("#abrir-menu").addEventListener("click", abrirCajon);
+$("#cajon").addEventListener("click", (e) => {
+  if (e.target.closest("[data-cerrar]")) return cerrarCajon();
+  const b = e.target.closest(".cajon-grupos button");
+  if (!b) return;
+  const accion = ACCIONES_MENU[b.dataset.ir ?? b.id];
+  if (!accion) return;
+  cerrarCajon(false);
+  aviso("");
+  Promise.resolve().then(accion).catch((err) => aviso(err.message, "error"));
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") cerrarCajon();
+});
 $("#salir").addEventListener("click", async () => {
   const b = $("#salir");
   b.disabled = true;
