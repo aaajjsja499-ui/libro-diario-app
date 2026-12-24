@@ -1191,7 +1191,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.33";
+export const VERSION_APP = "0.37";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -1979,6 +1979,9 @@ async function vistaClientes() {
     ${clientes.length === 0 ? "<p>Todavía no hay clientes.</p>" : `
     <label>Buscar cliente <input id="buscar-cliente" autocomplete="off" placeholder="Escribí el nombre o el apellido"></label>
     <div id="sugeridos"></div>
+    <form id="f-buscar-ci"><label>Buscar por CI <input name="cedula" inputmode="numeric" autocomplete="off" placeholder="CI completa, solo números"></label>
+      <button type="submit" class="secundario">Buscar</button></form>
+    <div id="hallados-ci"></div>
     <table><thead><tr><th>Nombre</th><th>Estado</th></tr></thead><tbody>
     ${clientes.map((c) => `<tr class="clic" data-cl="${esc(c.cliente_id)}"><td>${esc(c.nombre ?? "(sin nombre)")}${sinFicha(c.cliente_id) ? ` <span class="estado e-solicitado">ficha incompleta</span>` : ""}${conCarpeta.has(c.cliente_id) ? sinMes.has(c.cliente_id) ? ` <span class="estado e-solicitado">falta año y mes</span>` : "" : ` <span class="estado e-solicitado">sin carpeta</span>`}${faltaFirma.has(c.cliente_id) ? ` <span class="estado e-solicitado">falta firma</span>` : ""}</td><td>${est(c.estado)}</td></tr>`).join("")}
     </tbody></table>`}`;
@@ -1986,6 +1989,25 @@ async function vistaClientes() {
   contenido.querySelectorAll("tr.clic, #lista-sin-firma li.clic").forEach((tr) => tr.addEventListener("click", () => vistaFicha(tr.dataset.cl).catch((err) => aviso(err.message, "error"))));
   const caja = $("#buscar-cliente");
   if (caja) buscadorClientes(caja, $("#sugeridos"), clientes, (cl) => vistaFicha(cl).catch((err) => aviso(err.message, "error")), { conEstado: true });
+  const fci = $("#f-buscar-ci");
+  if (fci) fci.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const lugar = $("#hallados-ci");
+    const ci = soloDigitos(new FormData(fci).get("cedula"));
+    if (!/^\d{3,12}$/.test(ci)) {
+      lugar.innerHTML = `<p class="alerta a-ambar">Escribí la CI completa, solo con números.</p>`;
+      return;
+    }
+    lugar.textContent = "Buscando...";
+    try {
+      const r = await comando("cliente_buscar_cedula", crypto.randomUUID(), { cedula: ci });
+      const hs = r?.clientes ?? [];
+      lugar.innerHTML = hs.length ? `<ul>${hs.map((h) => `<li class="clic" data-cl="${esc(h.cliente_id)}">${esc(h.nombre ?? "(sin nombre)")}</li>`).join("")}</ul>` : "<p>Ningún cliente tiene esa CI.</p>";
+      lugar.querySelectorAll("li.clic").forEach((li) => li.addEventListener("click", () => vistaFicha(li.dataset.cl).catch((err) => aviso(err.message, "error"))));
+    } catch (err) {
+      lugar.innerHTML = `<p class="alerta a-rojo">${esc(err.message)}</p>`;
+    }
+  });
 }
 const CANALES = [
   ["RECOMENDACION_CLIENTE_BUEN_HISTORIAL", "Recomendado por un cliente con buen historial"],
@@ -2076,6 +2098,7 @@ function valorFicha(f, k) {
   if (v === null || v === void 0 || v === "") return "-";
   if (k === "fecha_nacimiento") return `${esc(fecha(v))}${f.edad != null ? ` (${esc(f.edad)} años)` : ""}`;
   if (k === "ingresos") return esc(fmt(v));
+  if (k === "cedula") return /^\d{3}$/.test(String(v)) ? `terminada en ${esc(v)}` : esc(v);
   if (k === "canal_captacion") return esc(CANALES.find(([c]) => c === v)?.[1] ?? v);
   if (k === "ubicacion_gps") {
     const m = linkMapa(v);
@@ -2084,6 +2107,16 @@ function valorFicha(f, k) {
   return esc(v);
 }
 function campoFicha([k, t, max, tipo, obl], g, fijo) {
+  if (k === "cedula" && g.__edicion) {
+    const dig = soloDigitos(g.cedula);
+    const fin = dig.length >= 3 ? `terminada en ${esc(dig.slice(-3))}` : "sin CI guardada";
+    return `<label>${t} <input name="cedula" maxlength="${max}" inputmode="numeric" autocomplete="off" value="" placeholder="Guardada: ${fin}"></label>
+      <p class="pista">Dejala vacía si no cambia. Si la escribís, va completa; el sistema guarda solo los 3 últimos dígitos.</p>`;
+  }
+  if (k === "cedula") {
+    return `<label>${t} <span class="obligatorio" title="obligatorio">*</span> <input name="cedula" maxlength="${max}" inputmode="numeric" autocomplete="off" required value="${esc(g.cedula ?? "")}"></label>
+      <p class="pista">Escribila completa. El sistema guarda solo los 3 últimos dígitos y una huella para avisar si se repite.</p>`;
+  }
   const ast = obl ? ' <span class="obligatorio" title="obligatorio">*</span>' : "";
   const req = obl ? " required" : "";
   const val = esc(k === "ingresos" && g[k] != null && g[k] !== "" ? fmt(g[k]) : g[k] ?? "");
@@ -2112,17 +2145,18 @@ async function cargarBarrios(form) {
   } catch {
   }
 }
-function datosFicha(fd, fijos = {}) {
+function datosFicha(fd, fijos = {}, cedulaOpcional = false) {
   const d = Object.fromEntries(CAMPOS_FICHA.map(([k]) => [k, String(fd.get(k) ?? "").trim()]));
   Object.assign(d, fijos);
   for (const k of NUMERICOS) {
     if (/[^\d\s.\-+()]/.test(d[k])) throw new Error(`${CAMPOS_FICHA.find(([c]) => c === k)[1].replace(/ \(.*\)$/, "")}: solo números.`);
     d[k] = soloDigitos(d[k]);
   }
-  const falta = CAMPOS_FICHA.filter(([k, , , , obl]) => obl && !d[k]).map(([, t]) => t.replace(/ \(.*\)$/, "")).map((t) => t[0].toLowerCase() + t.slice(1));
+  const falta = CAMPOS_FICHA.filter(([k, , , , obl]) => obl && !d[k] && !(cedulaOpcional && k === "cedula")).map(([, t]) => t.replace(/ \(.*\)$/, "")).map((t) => t[0].toLowerCase() + t.slice(1));
   if (falta.length) throw new Error(`Falta: ${falta.join(", ")}.`);
   if (d.canal_captacion === "OTRO" && !d.canal_descripcion) throw new Error("Falta describir cómo llegó el cliente (Otro).");
   if (d.canal_captacion !== "OTRO") d.canal_descripcion = "";
+  if (cedulaOpcional && !d.cedula) delete d.cedula;
   return d;
 }
 function avisoGuardado(r) {
@@ -2297,6 +2331,44 @@ function avisoRenovacion(d) {
 }
 const PEDIDOS_DATOS = { VER: "Ver sus datos", CORREGIR: "Corregir un dato", EXPORTAR: "Llevarse una copia", BAJA: "Darse de baja", OTRO: "Otro pedido" };
 const tituloCampo = (k) => (CAMPOS_FICHA.find(([c]) => c === k) ?? [k, k])[1];
+const DATOS_TILDE = [["CEDULA", "Cédula"], ["DOMICILIO", "Domicilio"], ["INGRESOS", "Ingresos"], ["TRABAJO", "Trabajo o negocio"]];
+const ESTADOS_TILDE = [
+  ["DECLARADO", "Declarado por el cliente"],
+  ["VISTO_PAPEL", "Visto en el papel"],
+  ["VERIFICADO_VISITA", "Verificado en la visita"],
+  ["SIN_RESPALDO", "Sin respaldo (retirar la tilde)"]
+];
+async function seccionTildes(cl) {
+  const lugar = $("#tildes-carpeta");
+  if (!lugar) return;
+  const tildes = await leer(sb.from("vista_tildes_cliente").select("dato,estado,fecha,vence_el,vigente,numero_carpeta").eq("cliente_id", cl));
+  if (!lugar.isConnected) return;
+  const de = new Map(tildes.map((t) => [t.dato, t]));
+  const nombreEstado = (e) => ESTADOS_TILDE.find(([c]) => c === e)?.[1] ?? e;
+  lugar.innerHTML = `
+    <table id="tabla-tildes"><thead><tr><th>Dato</th><th>Estado</th><th>Vence</th></tr></thead><tbody>
+    ${DATOS_TILDE.map(([d, n]) => {
+    const t = de.get(d);
+    if (!t) return `<tr data-dato="${d}"><td>${n}</td><td>sin tilde</td><td>-</td></tr>`;
+    const estado = t.estado === "SIN_RESPALDO" ? "sin respaldo" : `${esc(nombreEstado(t.estado))}${t.vigente ? "" : " (vencida)"}`;
+    return `<tr data-dato="${d}"><td>${n}</td><td>${estado}<br><span class="pista">${fecha(t.fecha)}, bibliorato ${esc(t.numero_carpeta)}</span></td><td>${t.estado === "SIN_RESPALDO" ? "-" : fecha(t.vence_el)}</td></tr>`;
+  }).join("")}
+    </tbody></table>
+    <form id="f-tilde" class="f-chica"><strong>Marcar una tilde</strong>
+      <div class="fila"><label>Dato <select name="dato">${DATOS_TILDE.map(([c, n]) => `<option value="${c}">${n}</option>`).join("")}</select></label>
+      <label>Estado <select name="estado">${ESTADOS_TILDE.map(([c, n]) => `<option value="${c}">${n}</option>`).join("")}</select></label></div>
+      <label>Nota (para retirar, por qué) <input name="nota" maxlength="300" autocomplete="off"></label>
+      <p class="pista">La tilde queda con tu usuario, la fecha y el bibliorato. Vence a los 6 meses, cuando toca renovar la carpeta.
+        "Verificado en la visita" pide una visita al domicilio registrada que confirmó, de los últimos 6 meses, y vence cuando vence esa visita.</p>
+      <div class="botones"><button type="submit" class="secundario">Marcar</button></div></form>`;
+  formulario(lugar.querySelector("#f-tilde"), "tilde_registrar", (fd) => {
+    const d = { cliente_id: cl, dato: String(fd.get("dato")), estado: String(fd.get("estado")) };
+    const nota = String(fd.get("nota") ?? "").trim();
+    if (d.dato === "CEDULA" && d.estado === "VERIFICADO_VISITA") throw new Error("La cédula no se verifica en la visita: marcala como vista en el papel.");
+    if (d.estado === "SIN_RESPALDO" && nota.length < 10) throw new Error("Para retirar una tilde escribí por qué (10 caracteres o más).");
+    return nota ? { ...d, nota } : d;
+  }, () => seccionTildes(cl));
+}
 async function seccionDatosCliente(cl, historial) {
   const lugar = $("#datos-cliente");
   const avisoFirma = $("#aviso-firma");
@@ -2428,13 +2500,19 @@ async function vistaFicha(cl, guardado) {
     ${pagos.map((p) => `<tr${p.anulado ? ' class="anulado"' : ""}><td>${fecha(p.fecha_pago)}</td><td class="n">${p.anulado ? `<s>${fmt(p.importe)}</s>` : fmt(p.importe)}</td><td>${p.anulado ? "anulado" : p.con_atraso ? "con atraso" : "a tiempo"}</td></tr>`).join("")}
     </tbody></table>`}
     <h3>Datos del cliente</h3>
-    <div id="datos-cliente"><p class="pista">Leyendo…</p></div>`;
+    <div id="datos-cliente"><p class="pista">Leyendo…</p></div>
+    <h3>Datos en la carpeta</h3>
+    <div id="tildes-carpeta"><p class="pista">Leyendo…</p></div>`;
   if (guardado) avisoGuardado(guardado);
   $("#volver").addEventListener("click", () => vistaClientes().catch((err) => aviso(err.message, "error")));
   seccionCarpeta(cl, carpeta);
   seccionDatosCliente(cl, historial).catch((err) => {
     const lugar = $("#datos-cliente");
     if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron mostrar los datos del cliente: ${esc(err.message)}</p>`;
+  });
+  seccionTildes(cl).catch((err) => {
+    const lugar = $("#tildes-carpeta");
+    if (lugar) lugar.innerHTML = `<p class="alerta a-ambar">No se pudieron mostrar las tildes de la carpeta: ${esc(err.message)}</p>`;
   });
   datosParaPrestar(cl).catch((err) => {
     const lugar = $("#otorg");
@@ -2446,7 +2524,7 @@ async function vistaFicha(cl, guardado) {
   $("#editar").addEventListener("click", () => {
     const ed = $("#edicion");
     ed.hidden = false;
-    const g = { ...f, tipo_documento: "CI" };
+    const g = { ...f, tipo_documento: "CI", __edicion: true };
     if (!g.primer_nombre) {
       const [p1, ...resto] = String(f.nombres || cliente.nombre || "").trim().split(/\s+/);
       g.primer_nombre = p1 ?? "";
@@ -2469,7 +2547,7 @@ async function vistaFicha(cl, guardado) {
       "ficha_guardar",
       (fd) => ({
         cliente_id: cl,
-        ...datosFicha(fd, fijo ? { canal_captacion: f.canal_captacion, canal_descripcion: f.canal_descripcion ?? "" } : {}),
+        ...datosFicha(fd, fijo ? { canal_captacion: f.canal_captacion, canal_descripcion: f.canal_descripcion ?? "" } : {}, true),
         ...String(fd.get("motivo") ?? "").trim() ? { motivo: String(fd.get("motivo")).trim() } : {}
       }),
       (resultado) => vistaFicha(cl, resultado)
@@ -2507,7 +2585,84 @@ async function vistaAjustesMora() {
     <h3>Cambios</h3>
     ${cambios.length ? `<table id="m-cambios"><thead><tr><th>Fecha</th><th>Tasa</th><th class="n">Gracia</th><th>Recargo</th><th>Quién</th><th>Motivo</th></tr></thead><tbody>
       ${cambios.map((c) => `<tr><td>${esc(fechaCorta(c.creado_en))}</td><td>${esc(pctMora(c.tasa_mensual_pct))}</td><td class="n">${esc(String(c.dias_gracia))}</td>
-        <td>${esc(pctMora(c.punitorio_pct))}</td><td>${esc(c.quien ?? "-")}</td><td>${esc(c.motivo ?? "")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">Todavía no hubo cambios.</p>`}`;
+        <td>${esc(pctMora(c.punitorio_pct))}</td><td>${esc(c.quien ?? "-")}</td><td>${esc(c.motivo ?? "")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">Todavía no hubo cambios.</p>`}
+    ${a.puede_cambiar ? `<h3>Cédulas</h3>
+      <div id="ci-estado"><p class="pista">Leyendo el estado de las cédulas...</p></div>
+      <p class="pista">Desde la cédula mínima el sistema guarda solo los 3 últimos dígitos y una huella. Las fichas cargadas antes
+        pueden tener la CI completa: este botón las pasa a la forma nueva, todas juntas. No se deshace. Mientras quede alguna,
+        no se pueden cargar ni buscar cédulas.</p>
+      <p class="botones"><button type="button" class="secundario" id="reducir-ci">Reducir cédulas guardadas</button></p>
+      <div id="reducir-ci-r"></div>
+      <form id="f-buscar-ci-hist"><label>Buscar una CI también en las versiones anteriores de las fichas
+        <input name="cedula" inputmode="numeric" autocomplete="off" placeholder="CI completa, solo números"></label>
+        <button type="submit" class="secundario">Buscar</button></form>
+      <div id="hallados-ci-hist"></div>` : ""}`;
+  const estadoCi = async () => {
+    const lugar = $("#ci-estado");
+    if (!lugar) return;
+    try {
+      const e = await comando("cedula_estado", crypto.randomUUID(), {});
+      if (!lugar.isConnected) return;
+      const pend = Number(e?.pendientes ?? 0);
+      lugar.innerHTML = `${pend ? `<p class="alerta a-ambar" id="ci-pendientes">Hay ${pend} ${pend === 1 ? "ficha" : "fichas"} con la CI completa. Hasta reducirlas no se pueden cargar ni buscar cédulas.</p>` : ""}
+        <div class="resumen" id="ci-resumen">
+        <span>Clientes con cédula</span><span>${esc(String(e?.clientes_con_huella ?? 0))}</span>
+        <span>Clientes sin cédula cargada</span><span>${esc(String(e?.clientes_sin_cedula ?? 0))}</span>
+        <span>Clientes con la CI repetida</span><span>${esc(String(e?.clientes_con_ci_repetida ?? 0))}</span>
+        <span>Clave de la cédula</span><span>${e?.clave_version ? `versión ${esc(String(e.clave_version))}, desde el ${fecha(e.clave_registrada_en)}` : "todavía no registrada"}</span>
+        ${Number(e?.huellas_otra_clave ?? 0) ? `<span>Cédulas de otra clave</span><span class="t-ambar">${esc(String(e.huellas_otra_clave))}</span>` : ""}
+        </div>
+        ${e?.clave_version ? "" : `<p class="alerta a-ambar" id="ci-sin-clave">Antes de cargar, buscar o reducir cédulas hay que registrar la clave del servidor. Hacelo una sola vez, después de guardar la clave fuera de Supabase.</p>
+        <p class="botones"><button type="button" id="registrar-clave">Registrar la clave de la cédula</button></p><div id="registrar-clave-r"></div>`}`;
+      $("#registrar-clave")?.addEventListener("click", async (ev) => {
+        if (!window.confirm("¿Registrar la clave de la cédula que tiene el servidor? Se hace una sola vez y no se cambia desde la app.")) return;
+        ev.target.disabled = true;
+        try {
+          await comando("cedula_clave_registrar", crypto.randomUUID(), {});
+          estadoCi();
+        } catch (err) {
+          const r = $("#registrar-clave-r");
+          if (r) r.innerHTML = `<p class="alerta a-rojo">${esc(err.message)}</p>`;
+          ev.target.disabled = false;
+        }
+      });
+    } catch (err) {
+      if (lugar.isConnected) lugar.innerHTML = `<p class="alerta a-rojo">${esc(err.message)}</p>`;
+    }
+  };
+  estadoCi();
+  const fh = $("#f-buscar-ci-hist");
+  if (fh) fh.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const lugar = $("#hallados-ci-hist");
+    const ci = soloDigitos(new FormData(fh).get("cedula"));
+    if (!/^\d{3,12}$/.test(ci)) {
+      lugar.innerHTML = `<p class="alerta a-ambar">Escribí la CI completa, solo con números.</p>`;
+      return;
+    }
+    lugar.textContent = "Buscando...";
+    try {
+      const r = await comando("cliente_buscar_cedula", crypto.randomUUID(), { cedula: ci, historico: true });
+      const hs = r?.clientes ?? [];
+      lugar.innerHTML = hs.length ? `<ul>${hs.map((h) => `<li class="clic" data-cl="${esc(h.cliente_id)}">${esc(h.nombre ?? "(sin nombre)")}: versión ${esc(String(h.ficha_version))} de la ficha, ${fecha(h.guardada_en)}${h.vigente ? " (la actual)" : " (anterior)"}</li>`).join("")}</ul>` : "<p>Ninguna versión de ficha tiene esa CI.</p>";
+      lugar.querySelectorAll("li.clic").forEach((li) => li.addEventListener("click", () => vistaFicha(li.dataset.cl).catch((err) => aviso(err.message, "error"))));
+    } catch (err) {
+      lugar.innerHTML = `<p class="alerta a-rojo">${esc(err.message)}</p>`;
+    }
+  });
+  $("#reducir-ci")?.addEventListener("click", async (ev) => {
+    const lugar = $("#reducir-ci-r");
+    if (!window.confirm("¿Pasar todas las CI completas guardadas a sus 3 últimos dígitos y su huella? No se deshace.")) return;
+    ev.target.disabled = true;
+    try {
+      const r = await comando("cedula_reducir", crypto.randomUUID(), {});
+      lugar.innerHTML = `<p class="alerta a-verde">${r?.reducidas ? `Listo: ${esc(String(r.reducidas))} ${r.reducidas === 1 ? "ficha reducida" : "fichas reducidas"}.` : "No quedaba ninguna CI completa."}</p>`;
+      estadoCi();
+    } catch (err) {
+      lugar.innerHTML = `<p class="alerta a-rojo">${esc(err.message)}</p>`;
+      ev.target.disabled = false;
+    }
+  });
   const form = $("#f-mora");
   if (!form) return;
   formulario(form, "mora_ajustar", (fd) => {
