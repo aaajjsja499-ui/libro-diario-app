@@ -938,3 +938,20 @@ th {
 .cajon-pie .salir:hover {
   background: #fdecea;
 }
+.ajuste,
+.arqueo {
+  background: #fff;
+  border-radius: .9rem;
+  box-shadow: var(--sombra);
+  padding: .75rem .8rem;
+  margin: .6rem 0;
+}
+.ajuste p {
+  margin: 0.25rem 0;
+}
+.arqueo table {
+  margin-top: 0.3rem;
+}
+#a-guardado table {
+  margin: 0.4rem 0;
+}

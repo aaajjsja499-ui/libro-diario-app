@@ -489,14 +489,16 @@ function listaInicio(filas, clientes, monto) {
     <td>${esc(clientes.get(p.cliente_id)?.nombre ?? "-")}</td><td class="n">${fmt(monto(p))}</td></tr>`).join("")}</tbody></table>`;
 }
 async function vistaInicio() {
-  const [prestamos, clientes, lista, vencen, cobros] = await Promise.all([
+  const [prestamos, clientes, lista, vencen, cobros, pArqueo] = await Promise.all([
     leer(sb.from("proyecciones_prestamo").select("prestamo_id,cliente_id,estado,monto_solicitado,monto_aprobado,actualizado_en").order("actualizado_en", { ascending: false })),
     nombresClientes(),
     cajas(),
     leer(sb.rpc("aprobados_por_entregar")).catch(() => []),
     // v0.13: cuantos dias le quedan a cada aprobacion
-    leer(sb.rpc("cobros_de_hoy")).catch(() => null)
+    leer(sb.rpc("cobros_de_hoy")).catch(() => null),
     // v0.43: si no se puede leer, el inicio sale igual sin esas cifras
+    leer(sb.rpc("permisos_arqueo")).catch(() => null)
+    // v0.45: ajustes de arqueo que esperan la confirmacion de este usuario
   ]);
   const diasDe = new Map((Array.isArray(vencen) ? vencen : []).map((v) => [v.prestamo_id, v]));
   const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
@@ -560,6 +562,15 @@ async function vistaInicio() {
     }),
     masCerca !== null && masCerca <= 5
   ) : ""}
+      ${Number(pArqueo?.ajustes_esperando ?? 0) > 0 ? tarea(
+    "i-tarea-arqueo",
+    `Ajustes de arqueo por confirmar (${pArqueo.ajustes_esperando})`,
+    "Otro usuario contó la plata y encontró una diferencia. Hasta que la confirmes, el libro no cambia.",
+    "Revisar",
+    "i-ver-arqueo",
+    "",
+    true
+  ) : ""}
       ${porAprobar.length || porEntregar.length ? "" : `<p class="pista">No hay solicitudes esperando ni préstamos esperando la entrega.</p>`}
     </div>
     <h3>Crear</h3>
@@ -572,6 +583,10 @@ async function vistaInicio() {
     vistaSolicitud().catch((err) => aviso(err.message, "error"));
   });
   $("#i-cobros").addEventListener("click", () => mostrar("cobros"));
+  $("#i-ver-arqueo")?.addEventListener("click", () => {
+    marcarMenu("inicio");
+    vistaArqueo().catch((err) => aviso(err.message, "error"));
+  });
   $("#i-revisar")?.addEventListener("click", () => {
     marcarMenu("prestamos");
     vistaSolicitudesPorAprobar().catch((err) => aviso(err.message, "error"));
@@ -1278,7 +1293,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.44";
+export const VERSION_APP = "0.45";
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -3376,9 +3391,12 @@ async function vistaCaja() {
       try {
         const m = await leer(sb.rpc("movimientos_cuenta", { p_instrumento_id: fd.get("cuenta"), p_desde: fd.get("desde"), p_hasta: fd.get("hasta") }));
         $("#c-movs").innerHTML = m.length ? `<table><thead><tr><th>Fecha</th><th>Qué</th><th>Forma</th><th class="n">Entra</th><th class="n">Sale</th><th class="n">Queda</th></tr></thead><tbody>
-          ${m.map((x) => `<tr><td>${esc(fechaCorta(x.fecha))}</td><td>${esc(QUE_MOVIMIENTO[x.movimiento] ?? QUE_EVENTO[x.tipo_evento] ?? x.tipo_evento)}${x.detalle ? `<br><span class="pista">${esc(x.detalle)}</span>` : ""}</td>
-            <td>${x.forma ? esc(formaEntrega(x.forma)) : '<span class="t-ambar">sin forma</span>'}</td><td class="n">${Number(x.entra) ? fmt(x.entra) : ""}</td>
-            <td class="n">${Number(x.sale) ? fmt(x.sale) : ""}</td><td class="n">${fmt(x.saldo)}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">No hubo movimientos en ese período.</p>`;
+          ${m.map((x) => {
+          const aj = x.detalle === "ajuste_arqueo";
+          return `<tr><td>${esc(fechaCorta(x.fecha))}</td><td>${aj ? `Ajuste de arqueo (${Number(x.sale) ? "faltante" : "sobrante"})` : `${esc(QUE_MOVIMIENTO[x.movimiento] ?? QUE_EVENTO[x.tipo_evento] ?? x.tipo_evento)}${x.detalle ? `<br><span class="pista">${esc(x.detalle)}</span>` : ""}`}</td>
+            <td>${aj ? '<span class="pista">no lleva</span>' : x.forma ? esc(formaEntrega(x.forma)) : '<span class="t-ambar">sin forma</span>'}</td><td class="n">${Number(x.entra) ? fmt(x.entra) : ""}</td>
+            <td class="n">${Number(x.sale) ? fmt(x.sale) : ""}</td><td class="n">${fmt(x.saldo)}</td></tr>`;
+        }).join("")}</tbody></table>` : `<p class="pista">No hubo movimientos en ese período.</p>`;
       } catch (err) {
         aviso(err.message, "error");
       }
@@ -3648,6 +3666,216 @@ async function segundoFactor() {
     entrar();
   });
 }
+const ESTADO_LINEA_ARQUEO = {
+  cuadra: ["Cuadra", ""],
+  ajustada: ["Ajustada", "verde"],
+  pedido: ["Ajuste pedido", "ambar"],
+  sin_pedir: ["Sin ajustar", "rojo"],
+  sin_ajuste: ["Quedó sin ajustar", "gris"]
+};
+const ESTADO_AJUSTE = { por_confirmar: "Por confirmar", confirmado: "Confirmado", vencido: "Vencido", sin_valor: "Ya no vale" };
+const textoDif = (d) => {
+  const v = Number(d);
+  return v === 0 ? "0" : `${v < 0 ? "Faltan" : "Sobran"} ${fmt(Math.abs(v))}`;
+};
+const claseDif = (d) => Number(d) < 0 ? "t-rojo" : Number(d) > 0 ? "t-ambar" : "";
+const hora = (ts) => ts ? new Intl.DateTimeFormat("es-PY", { timeZone: "America/Asuncion", hour: "2-digit", minute: "2-digit" }).format(new Date(ts)) : "";
+const venceEn = (seg) => {
+  const h = Math.floor(Number(seg) / 3600);
+  return h >= 1 ? `vence en ${h} ${h === 1 ? "hora" : "horas"}` : "vence en menos de una hora";
+};
+const CMD_CONFIRMAR_AJUSTE = {
+  clave: (sol) => `libro-diario:confirmar-ajuste:${sol}`,
+  tomar(sol) {
+    let c = null;
+    try {
+      c = localStorage.getItem(this.clave(sol));
+    } catch {
+    }
+    if (!c) {
+      c = crypto.randomUUID();
+      try {
+        localStorage.setItem(this.clave(sol), c);
+      } catch {
+      }
+    }
+    return c;
+  },
+  borrar(sol) {
+    try {
+      localStorage.removeItem(this.clave(sol));
+    } catch {
+    }
+  }
+};
+async function vistaArqueo(resultado = null) {
+  const p = await leer(sb.rpc("permisos_arqueo"));
+  if (!p.contar) {
+    contenido.innerHTML = `<h2>Arqueo de caja</h2><p class="pista" id="a-solo">El arqueo lo hacen el Supervisor y el Administrador.</p>`;
+    return;
+  }
+  const [ajustes, arqs] = await Promise.all([leer(sb.rpc("ajustes_arqueo_lista")), leer(sb.rpc("arqueos_negocio", { p_dias: 30 }))]);
+  const porConfirmar = ajustes.filter((a) => a.estado === "por_confirmar");
+  const resueltos = ajustes.filter((a) => a.estado !== "por_confirmar").slice(0, 10);
+  const fila = (a) => `<div class="ajuste" data-sol="${esc(a.solicitud_id)}">
+      <p><strong>${esc(a.cuenta)}: ${a.sentido === "faltante" ? "faltan" : "sobran"} ${fmt(a.monto)}</strong></p>
+      <p class="pista">Contado a las ${esc(hora(a.hora_conteo))} · pedido por ${esc(a.es_mio ? "vos" : a.pedido_por_correo ?? "-")} · ${esc(venceEn(a.segundos_restantes))}</p>
+      <p>${esc(a.descripcion ?? "")}</p>
+      ${a.puede_confirmar ? `<p class="botones"><button type="button" data-confirmar="${esc(a.solicitud_id)}">Confirmar el ajuste</button></p>` : a.motivo ? `<p class="pista">${esc(a.motivo)}</p>` : ""}</div>`;
+  const lineaArqueo = (q, l) => {
+    const [txt, color] = ESTADO_LINEA_ARQUEO[l.estado] ?? [l.estado, ""];
+    const puedePedir = l.estado === "sin_pedir" && p.pedir;
+    return `<tr><td>${esc(l.nombre)}</td><td class="n">${fmt(l.saldo_declarado)}</td><td class="n">${fmt(l.saldo_esperado)}</td>
+      <td class="n ${claseDif(l.diferencia)}">${esc(textoDif(l.diferencia))}</td>
+      <td><span class="${color ? `t-${color}` : ""}">${esc(txt)}</span>${l.motivo ? `<br><span class="pista">${esc(l.motivo)}</span>` : ""}
+        ${Number(l.movimientos_posteriores) > 0 ? `<br><span class="pista t-ambar">Hubo ${fmt(l.movimientos_posteriores)} movimientos entre el conteo y el guardado.</span>` : ""}
+        ${puedePedir ? `<br><button type="button" class="secundario" data-pedir="${esc(q.arqueo_id)}|${esc(l.instrumento_id)}">Pedir ajuste</button>` : ""}</td></tr>`;
+  };
+  contenido.innerHTML = `<h2>Arqueo de caja</h2>
+    <p class="pista">Contá la plata de todas las cuentas (caja, bancos y billeteras) y escribí lo que hay. El saldo del sistema aparece recién al guardar.</p>
+    <div id="a-resultado">${resultado ?? ""}</div>
+    <p class="botones"><button type="button" id="a-empezar">Empezar a contar</button></p>
+    <div id="a-conteo"></div>
+    ${porConfirmar.length ? `<h3>Ajustes por confirmar</h3><div id="a-por-confirmar">${porConfirmar.map(fila).join("")}</div>` : ""}
+    <div id="a-pedir"></div>
+    <h3>Arqueos de los últimos 30 días</h3>
+    ${arqs.length ? arqs.map((q) => `<section class="arqueo" data-arq="${esc(q.arqueo_id)}">
+      <p class="pista">${esc(fechaCorta(q.fecha))} a las ${esc(hora(q.hora_conteo))} · contó ${esc(q.es_mio ? "vos" : q.registrado_por_correo ?? "-")}${Number(q.numero_del_dia) > 1 ? ` · ${esc(q.numero_del_dia)}.º arqueo del día` : ""}</p>
+      <table><thead><tr><th>Cuenta</th><th class="n">Contado</th><th class="n">Sistema</th><th class="n">Diferencia</th><th></th></tr></thead>
+      <tbody>${(q.lineas ?? []).map((l) => lineaArqueo(q, l)).join("")}</tbody></table></section>`).join("") : `<p class="pista" id="a-sin-arqueos">Todavía no hay arqueos.</p>`}
+    ${resueltos.length ? `<h3>Ajustes pedidos</h3><table id="a-resueltos"><thead><tr><th>Cuenta</th><th class="n">Monto</th><th>Estado</th></tr></thead><tbody>
+      ${resueltos.map((a) => `<tr><td>${esc(a.cuenta)}<br><span class="pista">${esc(a.descripcion ?? "")}</span></td>
+        <td class="n">${a.sentido === "faltante" ? "-" : "+"}${fmt(a.monto)}</td>
+        <td>${esc(ESTADO_AJUSTE[a.estado] ?? a.estado)}${a.estado === "confirmado" && a.resuelto_por_correo ? `<br><span class="pista">por ${esc(a.resuelto_por_correo)}</span>` : ""}
+          ${a.estado !== "confirmado" && a.motivo ? `<br><span class="pista">${esc(a.motivo)}</span>` : ""}</td></tr>`).join("")}</tbody></table>` : ""}
+    <p class="pista">Un arqueo no se borra. Una diferencia se ajusta en dos pasos: el Supervisor o el Administrador la pide con la explicación, y otro Administrador la confirma${Number(p.administradores_activos) < 2 ? " (hoy hay un solo Administrador activo, así que todavía no se puede confirmar ninguna)" : ""}. Desde que empezás a contar hasta que se confirma, no muevas plata en esa cuenta: un movimiento en el medio deja la diferencia sin poder ajustarse y hay que contar de nuevo.</p>`;
+  $("#a-empezar").addEventListener("click", () => {
+    aviso("");
+    empezarConteo().catch((err) => aviso(err.message, "error"));
+  });
+  contenido.querySelectorAll("button[data-pedir]").forEach((b) => b.addEventListener("click", () => {
+    aviso("");
+    const [arq, inst] = b.dataset.pedir.split("|");
+    const q = arqs.find((x) => x.arqueo_id === arq);
+    abrirPedidoAjuste(q, (q?.lineas ?? []).find((l) => l.instrumento_id === inst), Number(p.administradores_activos));
+  }));
+  contenido.querySelectorAll("button[data-confirmar]").forEach((b) => b.addEventListener("click", () => {
+    aviso("");
+    confirmarAjusteArqueo(porConfirmar.find((a) => a.solicitud_id === b.dataset.confirmar), b).catch((err) => aviso(err.message, "error"));
+  }));
+}
+async function empezarConteo() {
+  $("#a-empezar").disabled = true;
+  let ini;
+  try {
+    ini = await comando("arqueo_empezar", crypto.randomUUID(), {});
+  } finally {
+    $("#a-empezar").disabled = false;
+  }
+  const cuentas = Array.isArray(ini?.cuentas) ? ini.cuentas : [];
+  if (!cuentas.length) throw new Error("El negocio no tiene cuentas activas para contar.");
+  const empezado = ini.empezado_en;
+  $("#a-empezar").hidden = true;
+  $("#a-conteo").innerHTML = `<form id="f-arqueo" class="formulario">
+      <p class="pista">Empezaste a contar a las ${esc(hora(empezado))}. Escribí lo que hay en cada cuenta, en guaraníes.</p>
+      ${cuentas.map((c) => `<label>${esc(c.nombre)}${c.tipo ? ` <span class="pista">(${esc(TIPO_CUENTA[c.tipo] ?? c.tipo)})</span>` : ""}
+        <input name="c-${esc(c.instrumento_id)}" inputmode="numeric" required autocomplete="off"></label>`).join("")}
+      <p class="botones"><button type="submit">Guardar el arqueo</button> <button type="button" class="secundario" id="a-cancelar">Cancelar</button></p></form>`;
+  $("#a-cancelar").addEventListener("click", () => {
+    $("#a-conteo").innerHTML = "";
+    $("#a-empezar").hidden = false;
+    aviso("");
+  });
+  formulario($("#f-arqueo"), "arqueo_registrar", (fd) => ({
+    inicio_id: ini.inicio_id,
+    cuentas: cuentas.map((c) => {
+      const t = String(fd.get(`c-${c.instrumento_id}`) ?? "").trim();
+      if (!t) throw new Error(`Escribí lo que contaste en ${c.nombre}. Si no hay nada, poné 0.`);
+      const v = t === "0" ? 0 : montoDe(t);
+      return { instrumento_id: c.instrumento_id, contado: v };
+    })
+  }), (r) => vistaArqueo(htmlResultadoArqueo(r)), (d) => revisarAntes({
+    titulo: "Guardar el arqueo",
+    filas: d.cuentas.map((x) => [cuentas.find((c) => c.instrumento_id === x.instrumento_id)?.nombre ?? "Cuenta", fmt(x.contado)]),
+    alertas: [["El arqueo no se borra. Al guardar vas a ver el saldo del sistema y la diferencia de cada cuenta.", "ambar"]],
+    confirmar: "Guardar el arqueo"
+  }));
+}
+function htmlResultadoArqueo(r) {
+  const lineas = Array.isArray(r?.lineas) ? r.lineas : [];
+  const conDif = lineas.filter((l) => Number(l.diferencia) !== 0);
+  return `<div class="alerta ${conDif.length ? "a-ambar" : "a-verde"}" id="a-guardado"><strong>${conDif.length ? `Arqueo guardado: ${conDif.length === 1 ? "una cuenta no coincide" : `${conDif.length} cuentas no coinciden`} con el sistema` : "Arqueo guardado: todo coincide con el sistema"}</strong>
+    <table><thead><tr><th>Cuenta</th><th class="n">Contado</th><th class="n">Sistema</th><th class="n">Diferencia</th></tr></thead><tbody>
+    ${lineas.map((l) => `<tr><td>${esc(l.nombre)}</td><td class="n">${fmt(l.saldo_declarado)}</td><td class="n">${fmt(l.saldo_esperado)}</td>
+      <td class="n ${claseDif(l.diferencia)}">${esc(textoDif(l.diferencia))}</td></tr>`).join("")}</tbody></table>
+    ${lineas.some((l) => Number(l.movimientos_posteriores) > 0) ? `<p class="t-ambar">Hubo movimientos entre que empezaste a contar y el guardado: esa diferencia no es confiable. Contá de nuevo.</p>` : conDif.length ? `<p>Para ajustar una diferencia, tocá Pedir ajuste en la lista de abajo y escribí qué pasó.</p>` : ""}</div>`;
+}
+function abrirPedidoAjuste(q, l, administradores = 2) {
+  if (!q || !l) return;
+  const lugar = $("#a-pedir");
+  lugar.innerHTML = `<h3>Pedir el ajuste</h3><form id="f-pedir-ajuste" class="formulario">
+      <div class="datos"><span>Cuenta</span><span>${esc(l.nombre)}</span><span>Diferencia</span><span class="${claseDif(l.diferencia)}">${esc(textoDif(l.diferencia))}</span>
+        <span>Contado</span><span>${esc(fechaCorta(q.fecha))} a las ${esc(hora(q.hora_conteo))}</span></div>
+      <label>Qué pasó (10 letras como mínimo)<textarea name="descripcion" required maxlength="300" placeholder="por ejemplo: no aparece el vuelto de un cobro de la mañana"></textarea></label>
+      <p class="botones"><button type="submit">Pedir el ajuste</button> <button type="button" class="secundario" id="a-pedir-cancelar">Cancelar</button></p></form>`;
+  $("#a-pedir-cancelar").addEventListener("click", () => {
+    lugar.innerHTML = "";
+    aviso("");
+  });
+  formulario(
+    $("#f-pedir-ajuste"),
+    "arqueo_ajuste_pedir",
+    (fd) => {
+      const descripcion = String(fd.get("descripcion") ?? "").trim();
+      if (descripcion.length < 10) throw new Error("Escribí qué pasó con la diferencia (10 letras como mínimo).");
+      return { arqueo_id: q.arqueo_id, instrumento_id: l.instrumento_id, descripcion };
+    },
+    () => vistaArqueo(`<div class="alerta a-verde" id="a-pedido"><strong>Ajuste pedido.</strong> Lo tiene que confirmar otro Administrador antes de 72 horas. Hasta entonces el libro no cambia.${administradores < 2 ? " Hoy hay un solo Administrador activo: el pedido queda esperando hasta que haya dos." : ""}</div>`),
+    (d) => revisarAntes({
+      titulo: "Pedir el ajuste",
+      filas: [["Cuenta", l.nombre], ["Diferencia", textoDif(l.diferencia), Number(l.diferencia) < 0 ? "rojo" : "ambar"], ["Qué pasó", d.descripcion]],
+      alertas: [["El pedido no se borra. El libro cambia recién cuando otro Administrador lo confirma.", "ambar"]],
+      confirmar: "Pedir el ajuste"
+    })
+  );
+  lugar.scrollIntoView({ block: "nearest" });
+}
+async function confirmarAjusteArqueo(a, boton) {
+  if (!a) return;
+  const faltante = a.sentido === "faltante";
+  const si = await revisarAntes({
+    titulo: "Confirmar el ajuste del arqueo",
+    filas: [
+      ["Cuenta", a.cuenta],
+      [faltante ? "Faltante" : "Sobrante", fmt(a.monto), faltante ? "rojo" : "ambar"],
+      ["Pedido por", a.pedido_por_correo ?? "-"],
+      ["Qué pasó", a.descripcion ?? ""],
+      ["Contado", `a las ${hora(a.hora_conteo)}`]
+    ],
+    alertas: [[faltante ? `Al confirmar, ${a.cuenta} baja ${fmt(a.monto)} en el libro, como faltante de caja. No se deshace.` : `Al confirmar, ${a.cuenta} sube ${fmt(a.monto)} en el libro, como sobrante de caja. No se deshace.`, faltante ? "rojo" : "ambar"]],
+    confirmar: "Confirmar el ajuste"
+  });
+  if (!si) return;
+  boton.disabled = true;
+  try {
+    let r;
+    try {
+      r = await comando("arqueo_ajuste_confirmar", CMD_CONFIRMAR_AJUSTE.tomar(a.solicitud_id), { solicitud_id: a.solicitud_id });
+    } catch (err) {
+      const hecho = (await leer(sb.rpc("ajustes_arqueo_lista")).catch(() => [])).find((x) => x.solicitud_id === a.solicitud_id && x.estado === "confirmado");
+      if (!hecho) throw err;
+      CMD_CONFIRMAR_AJUSTE.borrar(a.solicitud_id);
+      aviso("");
+      await vistaArqueo(`<div class="alerta a-verde" id="a-confirmado"><strong>Este ajuste ya está confirmado.</strong> ${esc(hecho.cuenta)}: ${hecho.sentido === "faltante" ? "bajó" : "subió"} ${fmt(hecho.monto)} en el libro${hecho.resuelto_por_correo ? `, confirmado por ${esc(hecho.resuelto_por_correo)}` : ""}${hecho.resuelto_en ? ` el ${esc(fechaCorta(hecho.resuelto_en))} a las ${esc(hora(hecho.resuelto_en))}` : ""}.</div>`);
+      return;
+    }
+    CMD_CONFIRMAR_AJUSTE.borrar(a.solicitud_id);
+    aviso("Listo.");
+    await vistaArqueo(`<div class="alerta a-verde" id="a-confirmado"><strong>Ajuste confirmado.</strong> ${esc(r.cuenta)}: ${r.sentido === "faltante" ? "bajó" : "subió"} ${fmt(r.monto)} en el libro.${r.saldo_cuenta == null ? "" : ` Ahora tiene ${fmt(r.saldo_cuenta)}.`}</div>`);
+  } finally {
+    boton.disabled = false;
+  }
+}
 const VISTAS = { ajustes_mora: vistaAjustesMora, lo_cobrado: vistaLoCobrado, inicio: vistaInicio, cobros: vistaCobros, prestamos: vistaPrestamos, clientes: vistaClientes, caja: vistaCaja, copia: vistaCopia };
 function marcarMenu(nombre) {
   document.querySelectorAll("#menu button[data-vista]").forEach((b) => b.classList.toggle("activo", b.dataset.vista === nombre));
@@ -3695,6 +3923,10 @@ const ACCIONES_MENU = {
   "i-gastos": () => {
     marcarMenu("inicio");
     return vistaGastos();
+  },
+  "i-arqueo": () => {
+    marcarMenu("inicio");
+    return vistaArqueo();
   },
   "i-visitas": () => {
     marcarMenu("inicio");
