@@ -8,7 +8,7 @@ cd "$RAIZ" || { echo "No existe la carpeta $RAIZ"; exit 2; }
 
 PROYECTO_PRUEBAS="phnvrktdlzpbgfkusjke"
 CLAVE_PUBLICABLE="sb_publishable_fT9EkZdN3H5SCJsfPW7N6Q_YzoJgJ6Z"
-PERMITIDOS_WEB="app.js config.js estilos.css icono.svg index.html manifest.webmanifest sw.js"
+PERMITIDOS_WEB="app.js config.js documentos.js estilos.css icono.svg index.html manifest.webmanifest sw.js vendor/jspdf-2.5.2.min.js"
 ESTE_SCRIPT="scripts/revisar_claves.sh"
 
 fallas=0
@@ -35,7 +35,17 @@ buscar "clave de AWS"                                 'AKIA[0-9A-Z]{16}'
 buscar "clave de una API de IA"                       'sk-(ant-)?[A-Za-z0-9_-]{20,}'
 buscar "proyecto de PRODUCCIÓN"                       'nwubmielgejpvkazgdhu'
 buscar "contraseña escrita en el código"             '([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc]ontrase[nñ]a|DB_PASS)[A-Za-z_]*[[:space:]]*[:=][[:space:]]*["'"'"'][^"'"'"'$]{4,}'
+# jsPDF (web/vendor, licencia MIT) trae en sus avisos de licencia los correos publicos de sus autores: ese unico archivo
+# queda fuera de la busqueda de correos, y a cambio tiene que ser exactamente el armado del 25/12/2026 (huella fija abajo).
+VENDOR_JSPDF="./web/vendor/jspdf-2.5.2.min.js"
+VENDOR_JSPDF_SHA256="718a3a2e7f7c3354c9ebb074c4b160190815a216ae23b987102c997e21acc8ee"
+ARCHIVOS_COMPLETOS=("${ARCHIVOS[@]}")
+mapfile -t ARCHIVOS < <(printf '%s\n' "${ARCHIVOS_COMPLETOS[@]}" | grep -v -x -F "$VENDOR_JSPDF")
 buscar "dirección de correo"                          '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+ARCHIVOS=("${ARCHIVOS_COMPLETOS[@]}")
+if [ -f "$VENDOR_JSPDF" ]; then
+  [ "$(sha256sum "$VENDOR_JSPDF" | cut -d' ' -f1)" = "$VENDOR_JSPDF_SHA256" ] || falla "web/vendor/jspdf-2.5.2.min.js no es el armado conocido (huella distinta)"
+fi
 buscar "número de teléfono de Paraguay"               '(\+?595[0-9 ]{8,}|\b09[6-9][0-9]{7}\b)'
 
 # Solo el proyecto de pruebas de Supabase.

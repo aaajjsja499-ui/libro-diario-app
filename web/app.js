@@ -348,6 +348,76 @@ async function cargarConstancias(pr) {
       ${c.motivo ? `<span class="pista">Motivo: ${esc(c.motivo)}</span>` : ""}</li>`;
   }).join("")}</ul>`;
 }
+const JSPDF_URL = "./vendor/jspdf-2.5.2.min.js";
+let claseJsPDF = null;
+async function cargarJsPDF() {
+  if (!claseJsPDF) {
+    const m = await import(JSPDF_URL);
+    claseJsPDF = m.jsPDF ?? m.default?.jsPDF ?? m.default;
+  }
+  return claseJsPDF;
+}
+const DOCUMENTOS_URL = "./documentos.js";
+let modDocumentos = null;
+const documentos = async () => modDocumentos ??= await import(DOCUMENTOS_URL);
+async function prepararDocumento(boton, armar) {
+  const lugar = boton.parentElement.querySelector(".doc-listo") ?? boton.insertAdjacentElement("afterend", Object.assign(document.createElement("span"), { className: "doc-listo" }));
+  boton.disabled = true;
+  lugar.innerHTML = ' <span class="pista">Armando el PDF…</span>';
+  try {
+    const { doc, archivo, titulo } = await armar(await cargarJsPDF());
+    const blob = doc.output("blob");
+    const file = new File([blob], archivo, { type: "application/pdf" });
+    const url = URL.createObjectURL(blob);
+    const puedeCompartir = typeof navigator.canShare === "function" && navigator.canShare({ files: [file] });
+    lugar.innerHTML = ` ${puedeCompartir ? '<button type="button" class="secundario" data-compartir>Compartir</button>' : ""}
+      <a class="boton secundario" href="${url}" download="${esc(archivo)}">Bajar</a>`;
+    lugar.querySelector("[data-compartir]")?.addEventListener("click", () => {
+      navigator.share({ files: [file], title: titulo }).catch((err) => {
+        if (err?.name !== "AbortError") aviso(`No se pudo compartir: ${err.message}`, "error");
+      });
+    });
+  } catch (err) {
+    lugar.innerHTML = "";
+    aviso(err.message, "error");
+  } finally {
+    boton.disabled = false;
+  }
+}
+function botonRecibo(evento_id) {
+  return `<button type="button" class="secundario chico" data-recibo="${esc(evento_id)}">Recibo</button>`;
+}
+function atarRecibos(raiz) {
+  raiz.querySelectorAll("[data-recibo]").forEach((b) => b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    prepararDocumento(b, async (J) => {
+      const [d, D] = await Promise.all([leer(sb.rpc("documento_recibo", { p_evento_id: b.dataset.recibo })), documentos()]);
+      return { doc: D.pdfRecibo(J, d), archivo: D.nombreArchivo(`recibo-${d.numero}`, d.cliente?.nombre), titulo: `Recibo ${d.numero}` };
+    });
+  }));
+}
+async function cargarDocumentos(p, conContrato) {
+  const lugar = $("#documentos");
+  if (!lugar) return;
+  let pagos = [];
+  try {
+    pagos = (await leer(sb.rpc("ficha_pagos_cliente", { p_cliente_id: p.cliente_id }))).filter((x) => x.prestamo_id === p.prestamo_id);
+  } catch {
+  }
+  if (!lugar.isConnected) return;
+  lugar.innerHTML = `
+    ${conContrato ? `<p><button type="button" class="secundario" id="b-contrato">Contrato (borrador)</button></p>
+      <p class="pista">Sale con los datos del préstamo y renglones para completar a mano la CI y los datos del prestamista. El texto legal lo revisás con tu abogado.</p>` : ""}
+    ${pagos.length === 0 ? '<p class="pista">Sin pagos: los recibos aparecen acá cuando se registra un pago.</p>' : `
+    <table><thead><tr><th>Pago</th><th class="n">Importe</th><th></th></tr></thead><tbody>
+    ${pagos.slice(0, 12).map((x) => `<tr${x.anulado ? ' class="anulado"' : ""}><td>${fecha(x.fecha_pago)}${x.anulado ? " (anulado)" : ""}</td><td class="n">${x.anulado ? `<s>${fmt(x.importe)}</s>` : fmt(x.importe)}</td><td>${botonRecibo(x.evento_id)}</td></tr>`).join("")}
+    </tbody></table>`}`;
+  atarRecibos(lugar);
+  $("#b-contrato")?.addEventListener("click", (e) => prepararDocumento(e.currentTarget, async (J) => {
+    const [d, D] = await Promise.all([leer(sb.rpc("documento_contrato", { p_prestamo_id: p.prestamo_id })), documentos()]);
+    return { doc: D.pdfContrato(J, d, hoyNegocio()), archivo: D.nombreArchivo(`contrato-${d.referencia}`, d.cliente?.nombre), titulo: `Contrato ${d.referencia}` };
+  }));
+}
 const entero = (v) => {
   const n = Number(String(v).replace(/\./g, "").replace(/,/g, "."));
   if (!Number.isInteger(n)) throw new Error("Ingresa un numero entero, sin decimales.");
@@ -778,9 +848,11 @@ async function vistaPrestamo(pr, opciones = {}) {
     <h3>Historial</h3>
     <div id="historial"><p class="pista">Leyendo…</p></div>
     <h3>Constancias</h3>
-    <div id="constancias"><p class="pista">Leyendo…</p></div>`;
+    <div id="constancias"><p class="pista">Leyendo…</p></div>
+    ${din || par ? `<h3>Documentos</h3><div id="documentos"><p class="pista">Leyendo…</p></div>` : ""}`;
   cargarHistorial(pr);
   cargarConstancias(pr);
+  if (din || par) cargarDocumentos(p, !!par);
   $("#volver").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
   $("#ir-ficha")?.addEventListener("click", () => vistaFicha(p.cliente_id).catch((err) => aviso(err.message, "error")));
   const acc = $("#acciones");
@@ -1053,7 +1125,7 @@ async function vistaPrestamo(pr, opciones = {}) {
       };
     }, async (res) => {
       await recargar();
-      const partes = ["Pago registrado."];
+      const partes = ["Pago registrado. El recibo está abajo, en Documentos."];
       if (res?.paso_a_vencido) partes.push("El préstamo pasó a vencido por el atraso.");
       if (Number(res?.mora_cobrada) > 0) partes.push(`Se cobraron ${fmt(res.mora_cobrada)} de mora.`);
       if (Number(res?.mora_exonerada) > 0) partes.push(`Se exoneraron ${fmt(res.mora_exonerada)}.`);
@@ -1311,7 +1383,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.48";
+export const VERSION_APP = "0.49";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -2813,8 +2885,8 @@ async function vistaFicha(cl, guardado) {
     </tbody></table>`}
     <h3>Pagos</h3>
     ${pagos.length === 0 ? "<p>Sin pagos.</p>" : `
-    <table><thead><tr><th>Fecha</th><th class="n">Importe</th><th></th></tr></thead><tbody>
-    ${pagos.map((p) => `<tr${p.anulado ? ' class="anulado"' : ""}><td>${fecha(p.fecha_pago)}</td><td class="n">${p.anulado ? `<s>${fmt(p.importe)}</s>` : fmt(p.importe)}</td><td>${p.anulado ? "anulado" : p.con_atraso ? "con atraso" : "a tiempo"}</td></tr>`).join("")}
+    <table id="pagos-ficha"><thead><tr><th>Fecha</th><th class="n">Importe</th><th></th><th></th></tr></thead><tbody>
+    ${pagos.map((p) => `<tr${p.anulado ? ' class="anulado"' : ""}><td>${fecha(p.fecha_pago)}</td><td class="n">${p.anulado ? `<s>${fmt(p.importe)}</s>` : fmt(p.importe)}</td><td>${p.anulado ? "anulado" : p.con_atraso ? "con atraso" : "a tiempo"}</td><td>${botonRecibo(p.evento_id)}</td></tr>`).join("")}
     </tbody></table>`}
     <h3>Datos del cliente</h3>
     <div id="datos-cliente"><p class="pista">Leyendo…</p></div>
@@ -2822,6 +2894,8 @@ async function vistaFicha(cl, guardado) {
     <div id="tildes-carpeta"><p class="pista">Leyendo…</p></div>`;
   if (guardado) avisoGuardado(guardado);
   $("#volver").addEventListener("click", () => vistaClientes().catch((err) => aviso(err.message, "error")));
+  const tablaPagos = $("#pagos-ficha");
+  if (tablaPagos) atarRecibos(tablaPagos);
   seccionCarpeta(cl, carpeta);
   seccionDatosCliente(cl, historial).catch((err) => {
     const lugar = $("#datos-cliente");
