@@ -1311,7 +1311,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.46";
+export const VERSION_APP = "0.47";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -2678,37 +2678,77 @@ async function seccionCiRepetida(cl, repetidaCon) {
   } else if (lista) {
     html = `<p class="alerta a-ambar">La misma CI está cargada en: ${esc(lista)}. No frena a este cliente.</p>`;
   }
+  const sinEfecto = Array.isArray(x.sin_efecto) ? x.sin_efecto : [];
+  if (sinEfecto.length) {
+    html += `<p class="pista">Marcas de fraude que quedaron sin efecto:</p><ul>${sinEfecto.map((m) => `<li>Marcada el ${esc(fecha(m.desde))}${m.quien ? ` por ${esc(m.quien)}` : ""}${m.motivo ? ` (${esc(m.motivo)})` : ""}; sin efecto desde el ${esc(fecha(m.sin_efecto_desde))}${m.sin_efecto_quien ? ` por ${esc(m.sin_efecto_quien)}` : ""}${m.sin_efecto_motivo ? `: ${esc(m.sin_efecto_motivo)}` : ""}${m.respaldo ? `. Respaldo: ${esc(m.respaldo)}` : ""}.</li>`).join("")}</ul>`;
+  }
   if (x.puede_marcar) {
     html += `<p><button type="button" class="secundario" id="fraude-abrir">Marcar esta ficha como fraude</button></p>
       <form id="f-fraude" hidden><label>Por qué esta ficha es fraude <input name="motivo" maxlength="500" autocomplete="off" placeholder="Por ejemplo: la cédula es de otra persona, confirmado con la original"></label>
-      <p class="pista">No se deshace: este cliente no va a recibir más préstamos. Los préstamos que ya tiene se siguen cobrando.</p>
+      <p class="pista">Este cliente no va a recibir más préstamos. Los préstamos que ya tiene se siguen cobrando. Si fue un error, solo el Administrador la puede dejar sin efecto, con motivo y respaldo.</p>
       <div><button type="submit" class="peligro">Marcar como fraude</button> <button type="button" class="secundario" id="fraude-cancelar">Cancelar</button></div></form>`;
   }
+  if (x.puede_dejar_sin_efecto) {
+    html += `<p><button type="button" class="secundario" id="sinefecto-abrir">Dejar sin efecto la marca</button></p>
+      <form id="f-sinefecto" hidden>
+      <label>Por qué la marca fue un error <input name="motivo" maxlength="500" autocomplete="off" placeholder="Por ejemplo: me equivoqué de ficha, la falsa es la otra"></label>
+      <label>Dónde está el respaldo <input name="respaldo" maxlength="200" autocomplete="off" placeholder="Por ejemplo: copia de la CI original en la carpeta 2026-12"></label>
+      <p class="pista">La marca no se borra: queda en el historial como sin efecto. Si la CI sigue cargada en otro cliente sin marca de fraude, todos los clientes con esa CI quedan frenados hasta que se corrija la CI o se marque la ficha falsa.</p>
+      <div><button type="submit" class="peligro">Dejar sin efecto</button> <button type="button" class="secundario" id="sinefecto-cancelar">Cancelar</button></div></form>`;
+  }
   lugar.innerHTML = html;
-  if (!x.puede_marcar) return;
-  const form = $("#f-fraude");
-  $("#fraude-abrir").addEventListener("click", () => {
-    form.hidden = false;
-    $("#fraude-abrir").hidden = true;
-  });
-  $("#fraude-cancelar").addEventListener("click", () => {
-    form.hidden = true;
-    $("#fraude-abrir").hidden = false;
-  });
   const nombre = $("h2")?.textContent?.trim() ?? "este cliente";
-  formulario(form, "cliente_marcar_fraude", (fd) => {
-    const motivo = String(fd.get("motivo") ?? "").trim();
-    if (motivo.length < MOTIVO_MIN) throw new Error(`Escribí por qué esta ficha es fraude (al menos ${MOTIVO_MIN} letras).`);
-    return { cliente_id: cl, motivo };
-  }, () => vistaFicha(cl), (d) => revisarAntes({
-    titulo: "Revisá antes de marcar como fraude",
-    filas: [["Cliente", nombre], ["La misma CI está en", lista || "otro cliente"], ["Motivo", d.motivo]],
-    alertas: [
-      ["No se deshace: este cliente no va a recibir más préstamos, ni aprobados ni entregas.", "rojo"],
-      ["Los otros clientes con esta CI dejan de estar frenados por ella.", "ambar"]
-    ],
-    confirmar: "Marcar como fraude"
-  }));
+  if (x.puede_marcar) {
+    const form = $("#f-fraude");
+    $("#fraude-abrir").addEventListener("click", () => {
+      form.hidden = false;
+      $("#fraude-abrir").hidden = true;
+    });
+    $("#fraude-cancelar").addEventListener("click", () => {
+      form.hidden = true;
+      $("#fraude-abrir").hidden = false;
+    });
+    formulario(form, "cliente_marcar_fraude", (fd) => {
+      const motivo = String(fd.get("motivo") ?? "").trim();
+      if (motivo.length < MOTIVO_MIN) throw new Error(`Escribí por qué esta ficha es fraude (al menos ${MOTIVO_MIN} letras).`);
+      return { cliente_id: cl, motivo };
+    }, () => vistaFicha(cl), (d) => revisarAntes({
+      titulo: "Revisá antes de marcar como fraude",
+      filas: [["Cliente", nombre], ["La misma CI está en", lista || "otro cliente"], ["Motivo", d.motivo]],
+      alertas: [
+        ["Este cliente no va a recibir más préstamos, ni aprobados ni entregas. Solo el Administrador la puede dejar sin efecto después, con motivo y respaldo.", "rojo"],
+        ["Los otros clientes con esta CI dejan de estar frenados por ella.", "ambar"]
+      ],
+      confirmar: "Marcar como fraude"
+    }));
+  }
+  if (x.puede_dejar_sin_efecto) {
+    const form = $("#f-sinefecto");
+    $("#sinefecto-abrir").addEventListener("click", () => {
+      form.hidden = false;
+      $("#sinefecto-abrir").hidden = true;
+    });
+    $("#sinefecto-cancelar").addEventListener("click", () => {
+      form.hidden = true;
+      $("#sinefecto-abrir").hidden = false;
+    });
+    const sigueRepetida = Array.isArray(x.otros) && x.otros.some((o) => !o.fraude);
+    formulario(form, "cliente_fraude_sin_efecto", (fd) => {
+      const motivo = String(fd.get("motivo") ?? "").trim();
+      const respaldo = String(fd.get("respaldo") ?? "").trim();
+      if (motivo.length < MOTIVO_MIN) throw new Error(`Escribí por qué la marca fue un error (al menos ${MOTIVO_MIN} letras).`);
+      if (respaldo.length < 5) throw new Error("Escribí dónde está el respaldo (al menos 5 letras), por ejemplo la carpeta donde quedó la copia de la CI.");
+      return { cliente_id: cl, motivo, respaldo };
+    }, () => vistaFicha(cl), (d) => revisarAntes({
+      titulo: "Revisá antes de dejar sin efecto la marca",
+      filas: [["Cliente", nombre], ["Marcada como fraude el", fecha(x.fraude?.desde)], ["Por qué fue un error", d.motivo], ["Respaldo", d.respaldo]],
+      alertas: [
+        ["La marca no se borra: queda en el historial como sin efecto, con tu motivo y el respaldo.", "ambar"],
+        sigueRepetida ? [`La misma CI sigue cargada en ${lista || "otro cliente"}: ningún cliente con esta CI va a recibir plata mientras siga repetida entre fichas sin marca de fraude. Para destrabarlo, el Administrador corrige la CI o marca la ficha falsa.`, "rojo"] : ["Ningún otro cliente sin marca de fraude tiene esta CI: este cliente vuelve a poder recibir préstamos.", "ambar"]
+      ],
+      confirmar: "Dejar sin efecto"
+    }));
+  }
 }
 async function vistaFicha(cl, guardado) {
   const [[cliente], [ficha], [res], prestamos, pagos, historial, [carpeta]] = await Promise.all([
