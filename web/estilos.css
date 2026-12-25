@@ -270,7 +270,7 @@ textarea {
   header {
     padding: .8rem 1rem;
   }
-  nav {
+  nav:where(#menu) {
     position: fixed;
     left: 0;
     right: 0;
@@ -283,11 +283,11 @@ textarea {
     border-top: 1px solid var(--borde);
     padding-bottom: calc(env(safe-area-inset-bottom) + var(--espacio-globo));
   }
-  nav[hidden] {
+  nav:where(#menu)[hidden] {
     display: none;
   }
-  nav button,
-  nav button.secundario {
+  nav:where(#menu) button,
+  nav:where(#menu) button.secundario {
     background: none;
     color: var(--suave);
     border: 0;
@@ -298,16 +298,16 @@ textarea {
     line-height: 1.15;
     font-weight: 500;
   }
-  nav button.activo {
+  nav:where(#menu) button.activo {
     background: none;
     color: var(--azul);
     font-weight: 700;
     box-shadow: inset 0 3px 0 var(--azul);
   }
-  body:has(nav:not([hidden])) main {
+  body:has(nav:where(#menu):not([hidden])) main {
     padding-bottom: calc(5.5rem + var(--espacio-globo));
   }
-  body:has(nav:not([hidden])) footer {
+  body:has(nav:where(#menu):not([hidden])) footer {
     padding-bottom: calc(5rem + var(--espacio-globo));
   }
   table:has(tr.clic) {
@@ -889,6 +889,7 @@ th {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  flex-wrap: nowrap;
   padding-bottom: .4rem;
 }
 .cajon-titulo {

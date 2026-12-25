@@ -34,6 +34,7 @@ async function comando(operacion, command_id, datos, opciones = {}) {
     const det = cuerpo.detalle ? ` (${cuerpo.detalle})` : "";
     const err = new Error(`${cuerpo.mensaje ?? "No se pudo completar la operacion."}${det}`);
     err.status = r.status;
+    err.codigo = cuerpo.codigo;
     throw err;
   }
   return cuerpo.resultado;
@@ -135,8 +136,8 @@ function textoPorDomicilio(d) {
 function lineaDomicilio(d) {
   if (!d) return ["No se pudo leer el domicilio del cliente.", "ambar"];
   if (d.estado === "VERIFICADO") {
-    const quien = d.responsable && d.origen === "VISITA" ? `, ${d.responsable}` : "";
-    return [d.origen === "MIGRACION" ? "Verificado: cliente del libro anterior, hasta su próxima actualización de datos." : `Verificado el ${fecha(d.fecha)} (${ORIGEN_DOMICILIO[d.origen] ?? "visita"}${quien}).`, "verde"];
+    const quien2 = d.responsable && d.origen === "VISITA" ? `, ${d.responsable}` : "";
+    return [d.origen === "MIGRACION" ? "Verificado: cliente del libro anterior, hasta su próxima actualización de datos." : `Verificado el ${fecha(d.fecha)} (${ORIGEN_DOMICILIO[d.origen] ?? "visita"}${quien2}).`, "verde"];
   }
   if (d.estado === "NO_COINCIDE") {
     return [`No coincide con lo declarado (${ORIGEN_DOMICILIO[d.origen] ?? "visita"} del ${fecha(d.fecha)}${d.nota ? `: ${d.nota}` : ""}). Así no se entrega.`, "rojo"];
@@ -500,6 +501,7 @@ async function vistaInicio() {
     leer(sb.rpc("permisos_arqueo")).catch(() => null)
     // v0.45: ajustes de arqueo que esperan la confirmacion de este usuario
   ]);
+  const pu = await leer(sb.rpc("permisos_usuarios")).catch(() => null);
   const diasDe = new Map((Array.isArray(vencen) ? vencen : []).map((v) => [v.prestamo_id, v]));
   const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
   const totalCaja = saldos.reduce((s, x) => s + Number(x ?? 0), 0);
@@ -539,8 +541,18 @@ async function vistaInicio() {
       ${cifra("Atrasados", cobros === null ? "-" : String(atrasados.length), atrasados.length ? " c-ambar" : "")}
       ${cifra("Activos", String(activos))}
     </div>
+    ${(Array.isArray(pu?.mis_retiros_resueltos) ? pu.mis_retiros_resueltos : []).map((m) => m.estado === "confirmado" ? `<p class="alerta a-verde">Confirmaron tu retiro de capital de ${fmt(m.monto)}: la plata salió (${esc(fechaHora(m.cuando))}).</p>` : `<p class="alerta a-ambar">Venció tu retiro de capital de ${fmt(m.monto)} sin confirmación: la plata no salió.</p>`).join("")}
     <h3>Para hacer</h3>
     <div class="tareas">
+      ${Number(pu?.retiros_esperando) > 0 ? tarea(
+    "i-retiros-espera",
+    Number(pu.retiros_esperando) === 1 ? "Un retiro de capital espera tu confirmación" : `${Number(pu.retiros_esperando)} retiros de capital esperan tu confirmación`,
+    `Lo pidió otro Administrador. Si nadie lo confirma en ${PLAZO_RETIRO_HORAS} horas, vence y la plata no sale.`,
+    "Ver y confirmar",
+    "i-retiros-aviso",
+    "",
+    true
+  ) : ""}
       ${tarea("i-hoy", "Cobros de hoy", cobrosTxt, aCobrar.length || cobros === null ? "Cobrar" : "Ver", "i-cobros", "", atrasados.length > 0)}
       ${porAprobar.length ? tarea(
     "i-aprobar",
@@ -591,6 +603,12 @@ async function vistaInicio() {
     marcarMenu("prestamos");
     vistaSolicitudesPorAprobar().catch((err) => aviso(err.message, "error"));
   });
+  $("#i-retiros-aviso")?.addEventListener("click", () => {
+    marcarMenu("inicio");
+    vistaRetiros().catch((err) => aviso(err.message, "error"));
+  });
+  $("#i-retiros").hidden = !pu?.retiros;
+  $("#i-usuarios").hidden = !pu?.usuarios;
   $("#i-cliente").addEventListener("click", () => {
     marcarMenu("clientes");
     vistaAltaCliente().catch((err) => aviso(err.message, "error"));
@@ -1293,7 +1311,9 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.45";
+export const VERSION_APP = "0.46";
+const PLAZO_RETIRO_HORAS = 72;
+const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
 const formaEntrega = (v) => FORMA_ENTREGA[v] ?? String(v ?? "");
 const PENDIENTE = "finprest.nuevo_prestamo_pendiente";
@@ -3221,6 +3241,8 @@ const SENTIDO_DUENO = {
 const opcionesCuentas = (lista, conSaldo = true) => lista.filter((c) => c.activa && c.tipo).map((c) => `<option value="${esc(c.id)}">${esc(c.nombre)}${conSaldo ? ` (hay ${fmt(c.saldo)})` : ""}</option>`).join("");
 async function vistaCaja() {
   const [lista, per] = await Promise.all([cajas(), leer(sb.rpc("permisos_cuentas"))]);
+  const du = per?.dueno ? await leer(sb.rpc("dueno_negocio")).catch(() => null) : null;
+  const soloPresta = du !== null && du?.es_dueno === false;
   const hoy = per?.hoy ?? hoyLocal();
   const sinTipo = lista.filter((c) => !c.tipo);
   const formasTxt = (c) => c.formas.map((f) => formaEntrega(f)).join(" o ");
@@ -3251,7 +3273,9 @@ async function vistaCaja() {
       <p class="pista">La forma sale de las dos cuentas: de la caja al banco es un depósito; del banco a la caja, efectivo; con una billetera y la caja, giro; entre bancos y billeteras, transferencia.</p>
       <p class="botones"><button type="submit">Pasar la plata</button></p></form>` : ""}
     ${per?.dueno ? `<form id="f-dueno" class="formulario"><strong>Movimientos del dueño</strong>
-      <label>Qué pasa <select name="sentido">${Object.entries(SENTIDO_DUENO).map(([k, t]) => `<option value="${esc(k)}">${esc(t)}</option>`).join("")}</select></label>
+      ${soloPresta ? `<p class="pista">${du.hay_dueno ? `El dueño del negocio es ${esc(du.dueno_correo ?? "otro Administrador")}.` : "Este negocio no tiene un dueño activo."}
+        Solo el dueño saca plata para sí o recibe la devolución de lo que prestó. Vos podés registrar cuando el dueño le presta al negocio.</p>` : ""}
+      <label>Qué pasa <select name="sentido">${Object.entries(SENTIDO_DUENO).filter(([k]) => !soloPresta || k === "dueño_presta").map(([k, t]) => `<option value="${esc(k)}">${esc(t)}</option>`).join("")}</select></label>
       <label>Forma de pago ${selectForma()}</label>
       <label>Cuenta <select name="caja" required data-saldo="si"></select></label>
       <label>Monto <input name="monto" inputmode="numeric" required autocomplete="off"></label>
@@ -3262,8 +3286,8 @@ async function vistaCaja() {
       <label>Forma de pago ${selectForma()}</label>
       <label>Cuenta <select name="caja" required data-saldo="si"></select></label>
       <label>Monto <input name="monto" inputmode="numeric" required autocomplete="off"></label>
-      <p class="pista">Con dos o más Administradores, el retiro queda pendiente hasta que otro lo confirme.</p>
-      <p class="botones"><button type="submit">Registrar</button></p></form>` : ""}
+      <p class="pista">Con dos o más Administradores, el retiro queda pendiente hasta que otro lo confirme, en "Retiros de capital" (botón en Inicio y acá abajo).</p>
+      <p class="botones"><button type="submit">Registrar</button> <button type="button" id="c-ver-retiros" class="secundario">Retiros de capital</button></p></form>` : ""}
     ${per?.banco ? `<h3>Préstamos del banco</h3><div id="c-banco"><p class="pista">Leyendo…</p></div>` : ""}
     ${per?.movimientos ? `<h3>Movimientos de una cuenta</h3>
       <form id="f-movs" class="formulario"><label>Cuenta <select name="cuenta">${lista.map((c) => `<option value="${esc(c.id)}">${esc(c.nombre)}</option>`).join("")}</select></label>
@@ -3372,7 +3396,7 @@ async function vistaCaja() {
       () => fCap.dataset.op || op,
       (fd) => ({ instrumento_id: fd.get("caja"), forma: fd.get("forma"), monto: montoDe(fd.get("monto")) }),
       async (r) => {
-        aviso(r?.estado === "pendiente" ? "Listo: el retiro queda pendiente hasta que otro Administrador lo confirme." : "Listo.", "ok");
+        aviso(r?.estado === "pendiente" ? 'Listo: el retiro queda pendiente hasta que otro Administrador lo confirme en "Retiros de capital". Si nadie lo confirma en 72 horas, vence y la plata no sale.' : "Listo.", "ok");
         await recargar();
       },
       async (d) => revisarAntes({
@@ -3382,6 +3406,7 @@ async function vistaCaja() {
       })
     );
   }
+  $("#c-ver-retiros")?.addEventListener("click", () => vistaRetiros().catch((err) => aviso(err.message, "error")));
   if (per?.banco) cargarBanco(lista, hoy, recargar);
   const fMov = $("#f-movs");
   if (fMov) {
@@ -3452,6 +3477,222 @@ function formularioVarias(form, operacionDe, armarDatos, alTerminar, revisar) {
       boton.disabled = false;
     }
   });
+}
+const NOMBRE_ROL = {
+  super_admin: "Super Admin",
+  administrador: "Administrador",
+  supervisor: "Supervisor",
+  operador_creditos: "Operador de créditos",
+  operador: "Operador",
+  cajero: "Cajero",
+  cobrador: "Cobrador",
+  solo_lectura: "Solo lectura",
+  sistema: "Sistema (tareas automáticas)"
+};
+const QUE_HACE_ROL = [
+  ["administrador", "Todo el negocio: usuarios, configuración, caja, capital y reportes. Los retiros de capital los confirma otro Administrador."],
+  ["supervisor", "Control y reportes: aprueba y entrega préstamos, gastos y mora. No cambia la configuración ni crea usuarios."],
+  ["operador_creditos", "Clientes y solicitudes de préstamo. Sin caja ni gastos."],
+  ["cajero", "Cobra cuotas y ve lo que se debe. No crea préstamos."],
+  ["solo_lectura", "Mira sin cambiar nada."]
+];
+const ESTADO_RETIRO = {
+  por_confirmar: ["Por confirmar", "e-solicitado"],
+  confirmado: ["Confirmado: salió", "e-aprobado"],
+  vencido: ["Venció: no salió", "e-vencido"],
+  ejecutado: ["Salió sin segundo control", "e-aprobado"]
+};
+const quien = (correo, mio) => mio ? "Vos" : correo ? correo : "Otro usuario";
+function textoQueda(seg) {
+  const s = Number(seg);
+  if (!(s > 0)) return "vence ya";
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h >= 1 ? `quedan ${h} h ${m} min` : `quedan ${m} min`;
+}
+function textoMinutos(min) {
+  const m = Number(min);
+  if (min === null || min === void 0 || Number.isNaN(m)) return "";
+  if (m < 1) return "Recién";
+  if (m < 60) return `Hace ${m} min`;
+  if (m < 48 * 60) return `Hace ${Math.floor(m / 60)} h`;
+  return `Hace ${Math.floor(m / 1440)} días`;
+}
+const CLAVE_CONFIRMAR = "finprest_confirmar_retiro_v1";
+function leerConfirmaciones() {
+  try {
+    const o = JSON.parse(localStorage.getItem(CLAVE_CONFIRMAR) ?? "{}");
+    return o && typeof o === "object" ? o : {};
+  } catch {
+    return {};
+  }
+}
+function guardarConfirmaciones(o) {
+  try {
+    localStorage.setItem(CLAVE_CONFIRMAR, JSON.stringify(o));
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function cmdConfirmacion(uid, ret) {
+  const b = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`finprest:confirmar_retiro:v1:${uid}:${ret}`))).slice(0, 16);
+  b[6] = b[6] & 15 | 128;
+  b[8] = b[8] & 63 | 128;
+  const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+const rechazoDeNegocio = (err) => err?.status === 422 || err?.status === 400 && Boolean(err?.codigo);
+async function usuarioSesion() {
+  const { data } = await sb.auth.getSession();
+  return data?.session?.user?.id ?? "sin-usuario";
+}
+async function vistaRetiros() {
+  const [l, per, lista, uid] = await Promise.all([leer(sb.rpc("retiros_capital_lista")), leer(sb.rpc("permisos_usuarios")), cajas(), usuarioSesion()]);
+  const conf = leerConfirmaciones();
+  const avisos = [];
+  for (const k of Object.keys(conf)) {
+    const [u, ret] = k.split("|");
+    if (u !== uid) continue;
+    const x = l.find((y) => y.retiro_id === ret);
+    if (x?.estado === "por_confirmar") continue;
+    if (x?.estado === "confirmado") avisos.push(`El retiro de ${fmt(x.monto)} que confirmabas quedó confirmado: salió de ${x.cuenta ?? "la cuenta"}.`);
+    delete conf[k];
+  }
+  guardarConfirmaciones(conf);
+  const pendienteDe = (ret) => conf[`${uid}|${ret}`];
+  const porConfirmar = l.filter((x) => x.estado === "por_confirmar");
+  const resto = l.filter((x) => x.estado !== "por_confirmar");
+  const otrosAdm = Math.max(0, Number(per?.administradores_activos ?? 0) - 1);
+  const fila = (x) => `<tr><td>${esc(fechaHora(x.pedido_en))}</td><td>${esc(quien(x.pedido_por_correo, x.es_mio))}</td>
+      <td class="n">${fmt(x.monto)}</td><td>${esc(x.cuenta ?? "")}${x.forma ? `, ${esc(formaEntrega(x.forma).toLowerCase())}` : ""}</td>`;
+  const accion = (x) => x.puede_confirmar ? `<button type="button" data-confirmar="${esc(x.retiro_id)}">${pendienteDe(x.retiro_id) ? "Reintentar la confirmación" : "Confirmar"}</button>
+       ${pendienteDe(x.retiro_id) ? '<br><span class="pista">Tu confirmación anterior quedó sin respuesta. El reintento usa la misma: no saca la plata dos veces.</span>' : ""}` : x.forma_falta ? '<span class="pista">Se pidió sin forma de pago: no se confirma. Hay que pedirlo de nuevo desde Cuentas.</span>' : x.es_mio ? `<span class="pista">${otrosAdm ? "Lo confirma otro Administrador" : "No hay otro Administrador activo: va a vencer"}</span>` : "";
+  contenido.innerHTML = `<h2>Retiros de capital</h2>
+    ${avisos.map((t) => `<p class="alerta a-verde">${esc(t)}</p>`).join("")}
+    <p class="pista">Con dos o más Administradores, un retiro de capital queda pedido hasta que lo confirma otro Administrador. Recién ahí sale la plata.
+      Si nadie lo confirma en ${PLAZO_RETIRO_HORAS} horas, vence y la plata no sale. La plata que saca el dueño para su uso va por Cuentas, "Movimientos del dueño", y no espera confirmación.</p>
+    <section class="inicio-bloque"><h3>Por confirmar${porConfirmar.length ? ` (${porConfirmar.length})` : ""}</h3>
+    ${porConfirmar.length ? `<table><thead><tr><th>Pedido</th><th>Quién</th><th class="n">Monto</th><th>Sale de</th><th>Hasta</th><th></th></tr></thead><tbody>
+      ${porConfirmar.map((x) => `${fila(x)}<td>${esc(fechaHora(x.vence_en))}<br><span class="pista">${esc(textoQueda(x.segundos_restantes))}</span></td>
+        <td>${accion(x)}</td></tr>`).join("")}
+      </tbody></table>
+      <p class="pista">El botón aparece si el pedido sigue vigente y lo pidió otro. Al confirmar, la base vuelve a controlar todo (plazo, caja, capital y patrimonio) y, si algo no da, no sale nada y lo dice.</p>` : `<p class="pista">No hay retiros esperando confirmación.</p>`}</section>
+    <section class="inicio-bloque"><h3>Últimos 30 días</h3>
+    ${resto.length ? `<table><thead><tr><th>Pedido</th><th>Quién</th><th class="n">Monto</th><th>Sale de</th><th>Qué pasó</th></tr></thead><tbody>
+      ${resto.map((x) => {
+    const [t, c] = ESTADO_RETIRO[x.estado] ?? [x.estado, ""];
+    return `${fila(x)}<td><span class="estado ${c}">${esc(t)}</span>${x.resuelto_en ? `<br><span class="pista">${esc(fechaHora(x.resuelto_en))}${x.estado === "confirmado" ? `, ${esc(quien(x.resuelto_por_correo, false))}` : ""}</span>` : ""}</td></tr>`;
+  }).join("")}
+      </tbody></table>` : `<p class="pista">No hubo otros retiros de capital.</p>`}</section>`;
+  const recargar = () => vistaRetiros().catch((err) => aviso(err.message, "error"));
+  contenido.querySelectorAll("button[data-confirmar]").forEach((b) => b.addEventListener("click", async () => {
+    const ret = b.dataset.confirmar;
+    b.disabled = true;
+    aviso("");
+    try {
+      const [l2, lista2] = await Promise.all([leer(sb.rpc("retiros_capital_lista")), cajas()]);
+      const x = l2.find((y) => y.retiro_id === ret);
+      if (!x || !x.puede_confirmar) {
+        aviso(x?.estado === "confirmado" ? "Ese retiro ya está confirmado." : "Ese retiro ya no está por confirmar.", "error");
+        await recargar();
+        return;
+      }
+      const cuenta = lista2.find((c) => c.id === x.instrumento_id);
+      const queda = (cuenta?.saldo ?? 0) - Number(x.monto);
+      const si = await revisarAntes({
+        titulo: "Confirmá el retiro de capital",
+        confirmar: "Confirmar el retiro",
+        filas: [
+          ["Lo pidió", quien(x.pedido_por_correo, false)],
+          ["Cuándo", fechaHora(x.pedido_en)],
+          ["Monto", fmt(x.monto)],
+          ["Sale de", `${x.cuenta ?? ""}${x.forma ? `, ${formaEntrega(x.forma).toLowerCase()}` : ""}`],
+          ["Hay ahora en " + (x.cuenta ?? "la cuenta"), fmt(cuenta?.saldo ?? 0)],
+          ["Quedaría", fmt(queda), queda < 0 ? "rojo" : void 0]
+        ],
+        alertas: [
+          ["Al confirmar, la plata sale de la cuenta como retiro de capital. Desde la app no se deshace.", "ambar"],
+          ["El saldo se leyó recién; la base lo vuelve a controlar al registrar.", "ambar"],
+          ...queda < 0 ? [["No alcanza: la base lo va a frenar.", "rojo"]] : []
+        ]
+      });
+      if (!si) return;
+      const uid2 = await usuarioSesion();
+      const clave = `${uid2}|${ret}`;
+      const cmd = await cmdConfirmacion(uid2, ret);
+      const c1 = leerConfirmaciones();
+      if (!c1[clave]) {
+        c1[clave] = { cmd, creado: (/* @__PURE__ */ new Date()).toISOString() };
+        guardarConfirmaciones(c1);
+      }
+      try {
+        await comando("capital_retiro_confirmar", cmd, { retiro_id: ret });
+      } catch (err) {
+        if (rechazoDeNegocio(err)) {
+          const c2 = leerConfirmaciones();
+          delete c2[clave];
+          guardarConfirmaciones(c2);
+        }
+        throw err;
+      }
+      const c3 = leerConfirmaciones();
+      delete c3[clave];
+      guardarConfirmaciones(c3);
+      aviso(`Listo: salieron ${fmt(x.monto)} de ${x.cuenta ?? "la cuenta"}.`, "ok");
+      await recargar();
+    } catch (err) {
+      aviso(err.message, "error");
+    } finally {
+      b.disabled = false;
+    }
+  }));
+}
+async function vistaUsuarios() {
+  const [u, per] = await Promise.all([leer(sb.rpc("usuarios_negocio")), leer(sb.rpc("permisos_usuarios")).catch(() => null)]);
+  const esAdm = per?.rol === "administrador";
+  const activos = u.filter((x) => x.activo && !x.es_sistema);
+  const nAdm = activos.filter((x) => x.rol === "administrador").length;
+  const enLinea = activos.filter((x) => x.en_linea).length;
+  const enApp = (x) => {
+    if (x.es_sistema) return '<span class="pista">Automático</span>';
+    if (x.en_linea) return `<span class="t-verde">● Usó la app hace menos de ${MINUTOS_EN_LINEA} min</span>`;
+    const hace = x.visto_en ? `${esc(textoMinutos(x.minutos_desde_visto))}<br><span class="pista">${esc(fechaHora(x.visto_en))}</span>` : "";
+    const ingreso = x.ultimo_ingreso ? `<br><span class="pista">Último ingreso: ${esc(fechaHora(x.ultimo_ingreso))}</span>` : "";
+    return hace || ingreso ? `${hace}${ingreso}` : `<span class="pista">${esAdm ? "Nunca" : "No en este momento"}</span>`;
+  };
+  contenido.innerHTML = `<h2>Usuarios y roles</h2>
+    <p class="pista">${activos.length} ${activos.length === 1 ? "usuario activo" : "usuarios activos"}; ${enLinea} ${enLinea === 1 ? "usó" : "usaron"} la app en los últimos ${MINUTOS_EN_LINEA} minutos.
+      Esto es orientativo: muestra cuándo la app avisó que estaba abierta, no prueba asistencia ni que la sesión siga abierta.</p>
+    <table id="u-lista"><thead><tr><th>Usuario</th><th>Rol</th><th>Estado</th><th>En la app</th></tr></thead><tbody>
+    ${u.map((x) => `<tr${x.activo ? "" : ' class="t-gris"'}><td>${esc(x.es_sistema ? "Sistema" : x.correo ?? "Sin correo de ingreso")}${x.es_vos ? " (vos)" : ""}</td>
+      <td>${esc(NOMBRE_ROL[x.rol] ?? x.rol ?? "-")}</td><td>${x.activo ? '<span class="estado e-activo">Activo</span>' : '<span class="estado">Inactivo</span>'}</td>
+      <td>${enApp(x)}</td></tr>`).join("")}
+    </tbody></table>
+    <p class="${nAdm === 0 ? "alerta a-rojo" : "pista"}">${nAdm === 0 ? "No hay Administradores activos: revisá esta situación." : nAdm >= 2 ? `Hay ${nAdm} Administradores activos: un retiro de capital espera la confirmación de otro Administrador.` : "Hay un solo Administrador activo: un retiro de capital sale sin segundo control y queda marcado así."}</p>
+    <h3>Qué hace cada rol</h3>
+    <table><tbody>${QUE_HACE_ROL.map(([r, t]) => `<tr><td><strong>${esc(NOMBRE_ROL[r])}</strong></td><td>${esc(t)}</td></tr>`).join("")}</tbody></table>
+    <p class="pista">Los usuarios y sus roles los da de alta el Administrador. Esta pantalla solo los muestra.</p>`;
+}
+let PRESENCIA = null, PRESENCIA_EN_CAMINO = false;
+function marcarPresencia() {
+  if (document.visibilityState === "hidden" || PRESENCIA_EN_CAMINO) return;
+  PRESENCIA_EN_CAMINO = true;
+  Promise.resolve(sb.rpc("presencia_marcar")).then(() => {
+  }, () => {
+  }).finally(() => {
+    PRESENCIA_EN_CAMINO = false;
+  });
+}
+function iniciarPresencia() {
+  marcarPresencia();
+  if (PRESENCIA) return;
+  PRESENCIA = setInterval(marcarPresencia, 12e4);
+  document.addEventListener("visibilitychange", marcarPresencia);
+}
+function pararPresencia() {
+  if (PRESENCIA) clearInterval(PRESENCIA);
+  PRESENCIA = null;
+  document.removeEventListener("visibilitychange", marcarPresencia);
 }
 async function cargarBanco(lista, hoy, recargar) {
   let obl = [];
@@ -3876,7 +4117,7 @@ async function confirmarAjusteArqueo(a, boton) {
     boton.disabled = false;
   }
 }
-const VISTAS = { ajustes_mora: vistaAjustesMora, lo_cobrado: vistaLoCobrado, inicio: vistaInicio, cobros: vistaCobros, prestamos: vistaPrestamos, clientes: vistaClientes, caja: vistaCaja, copia: vistaCopia };
+const VISTAS = { retiros: vistaRetiros, usuarios: vistaUsuarios, ajustes_mora: vistaAjustesMora, lo_cobrado: vistaLoCobrado, inicio: vistaInicio, cobros: vistaCobros, prestamos: vistaPrestamos, clientes: vistaClientes, caja: vistaCaja, copia: vistaCopia };
 function marcarMenu(nombre) {
   document.querySelectorAll("#menu button[data-vista]").forEach((b) => b.classList.toggle("activo", b.dataset.vista === nombre));
 }
@@ -3892,6 +4133,7 @@ function entrar() {
   $("#menu").hidden = false;
   $("#salir").hidden = false;
   $("#abrir-menu").hidden = false;
+  iniciarPresencia();
   mostrar("inicio");
 }
 document.querySelectorAll("#menu button[data-vista]").forEach((b) => b.addEventListener("click", () => {
@@ -3931,7 +4173,17 @@ const ACCIONES_MENU = {
   "i-visitas": () => {
     marcarMenu("inicio");
     return vistaVisitas();
+  },
+  "i-retiros": () => {
+    marcarMenu("inicio");
+    return vistaRetiros();
+  },
+  // v0.45
+  "i-usuarios": () => {
+    marcarMenu("inicio");
+    return vistaUsuarios();
   }
+  // v0.45
 };
 function abrirCajon() {
   $("#cajon").hidden = false;
@@ -3962,6 +4214,7 @@ document.addEventListener("keydown", (e) => {
 $("#salir").addEventListener("click", async () => {
   const b = $("#salir");
   b.disabled = true;
+  pararPresencia();
   const { error } = await sb.auth.signOut();
   b.disabled = false;
   if (error) return aviso("No se pudo cerrar la sesión. Probá de nuevo.", "error");
