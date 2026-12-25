@@ -1311,7 +1311,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.47";
+export const VERSION_APP = "0.48";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -3904,6 +3904,7 @@ function vistaIngreso() {
     const { error } = await sb.auth.signInWithPassword({ email: fd.get("correo"), password: fd.get("clave") });
     if (error) return aviso("Correo o contraseña incorrectos.", "error");
     aviso("");
+    INGRESO_RECIENTE = true;
     segundoFactor();
   });
 }
@@ -3920,7 +3921,7 @@ function qrComoImagen(q) {
 }
 async function segundoFactor() {
   const { data: nivel } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
-  if (nivel?.currentLevel === "aal2") return entrar();
+  if (nivel?.currentLevel === "aal2") return pasarCandado();
   const { data: factores } = await sb.auth.mfa.listFactors();
   let factor = factores?.totp?.find((f) => f.status === "verified");
   let alta = "";
@@ -3944,8 +3945,191 @@ async function segundoFactor() {
     const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: factor.id, code });
     if (error) return aviso("Código incorrecto o vencido.", "error");
     aviso("");
-    entrar();
+    pasarCandado();
   });
+}
+const PIN_CLAVE = "finprest_pin_v1";
+const PIN_ITER = 21e4;
+const PIN_INTENTOS = 5;
+const PIN_INACTIVO_MS = 5 * 60 * 1e3;
+let INGRESO_RECIENTE = false;
+let BLOQUEADA = false, ULTIMO_USO = Date.now(), VIGIA = null;
+const b64 = (u8) => btoa(String.fromCharCode(...u8));
+const deB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+function leerPin() {
+  try {
+    const r = JSON.parse(localStorage.getItem(PIN_CLAVE) ?? "null");
+    return r && r.v === 1 ? r : null;
+  } catch {
+    return null;
+  }
+}
+const guardarPin = (r) => localStorage.setItem(PIN_CLAVE, JSON.stringify(r));
+const borrarPin = () => localStorage.removeItem(PIN_CLAVE);
+async function derivarPin(pin, sal, iter) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: sal, iterations: iter }, k, 256));
+}
+function pinDebil(p) {
+  if (/^(\d)\1{5}$/.test(p)) return true;
+  return "0123456789012".includes(p) || "9876543210987".includes(p);
+}
+async function sesionUid() {
+  const { data } = await sb.auth.getSession();
+  return data?.session?.user?.id ?? null;
+}
+async function cerrarSesionLocal(texto) {
+  pararCandado();
+  borrarPin();
+  pararPresencia();
+  await sb.auth.signOut({ scope: "local" }).catch(() => {
+  });
+  ocultarCandado();
+  vistaIngreso();
+  aviso(texto, "error");
+}
+async function pasarCandado() {
+  const uid = await sesionUid();
+  if (!uid) {
+    borrarPin();
+    return vistaIngreso();
+  }
+  if (INGRESO_RECIENTE) {
+    INGRESO_RECIENTE = false;
+    return pantallaCrearPin(uid);
+  }
+  const r = leerPin();
+  if (r && r.uid === uid) return mostrarCandado();
+  return cerrarSesionLocal("Por seguridad, ingresá de nuevo con tu correo, contraseña y código para crear tu PIN.");
+}
+function pantallaCrearPin(uid) {
+  borrarPin();
+  $("#menu").hidden = true;
+  $("#salir").hidden = true;
+  $("#abrir-menu").hidden = true;
+  cerrarCajon(false);
+  contenido.innerHTML = `<h2>Crear tu PIN</h2>
+    <p>La app te lo va a pedir al abrirla en este teléfono y cuando la dejes 5 minutos sin usar. Es solo para este teléfono.</p>
+    <form id="f-pin-nuevo">
+      <label>PIN de 6 números <input name="pin" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" required></label>
+      <label>Repetí el PIN <input name="pin2" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" required></label>
+      <p class="pista">No uses números iguales (111111) ni seguidos (123456). Si fallás 5 veces, se cierra la sesión.</p>
+      <div><button type="submit">Guardar el PIN</button></div></form>`;
+  $("#f-pin-nuevo").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const pin = String(fd.get("pin") ?? ""), pin2 = String(fd.get("pin2") ?? "");
+    if (!/^\d{6}$/.test(pin)) return aviso("El PIN tiene que tener 6 números.", "error");
+    if (pin !== pin2) return aviso("Los dos PIN no coinciden. Escribilos de nuevo.", "error");
+    if (pinDebil(pin)) return aviso("Ese PIN es muy fácil de adivinar. Elegí otro.", "error");
+    const b = e.target.querySelector("button");
+    b.disabled = true;
+    const sal = crypto.getRandomValues(new Uint8Array(16));
+    const d = await derivarPin(pin, sal, PIN_ITER);
+    guardarPin({ v: 1, uid, sal: b64(sal), iter: PIN_ITER, d: b64(d), fallos: 0 });
+    aviso("PIN guardado en este teléfono.");
+    desbloquear(true);
+  });
+}
+function mostrarCandado() {
+  BLOQUEADA = true;
+  pararPresencia();
+  cerrarCajon(false);
+  let c = $("#candado");
+  if (!c) {
+    c = document.createElement("div");
+    c.id = "candado";
+    c.setAttribute("role", "dialog");
+    c.setAttribute("aria-modal", "true");
+    c.setAttribute("aria-label", "App bloqueada");
+    document.body.appendChild(c);
+  }
+  for (const s of ["header", "#cajon", "#aviso", "main", "footer"]) {
+    const el = $(s);
+    if (el) {
+      el.setAttribute("inert", "");
+      el.setAttribute("aria-hidden", "true");
+    }
+  }
+  const r = leerPin();
+  const quedan = PIN_INTENTOS - (r?.fallos ?? 0);
+  c.innerHTML = `<div class="candado-caja"><h2>Libro Diario</h2><p>Escribí tu PIN para seguir.</p>
+    <form id="f-pin"><label>PIN <input name="pin" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" required></label>
+      <p id="pin-aviso" class="pista" role="status">${quedan < PIN_INTENTOS ? `Te quedan ${quedan} intentos.` : ""}</p>
+      <div><button type="submit">Entrar</button></div></form>
+    <button type="button" id="pin-olvido" class="secundario">Olvidé mi PIN</button></div>`;
+  c.hidden = false;
+  c.querySelector("input")?.focus();
+  c.querySelector("#pin-olvido").addEventListener("click", () => cerrarSesionLocal("Sesión cerrada. Ingresá con tu correo, contraseña y código, y creá un PIN nuevo."));
+  c.querySelector("#f-pin").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const b = e.target.querySelector("button");
+    const pin = String(new FormData(e.target).get("pin") ?? "");
+    const reg = leerPin();
+    const uid = await sesionUid();
+    if (!reg || !uid || reg.uid !== uid) return cerrarSesionLocal("La sesión de este teléfono se cerró. Ingresá de nuevo.");
+    b.disabled = true;
+    const d = b64(await derivarPin(pin, deB64(reg.sal), reg.iter));
+    b.disabled = false;
+    if (/^\d{6}$/.test(pin) && d === reg.d) {
+      guardarPin({ ...reg, fallos: 0 });
+      return desbloquear(false);
+    }
+    const fallos = (reg.fallos ?? 0) + 1;
+    if (fallos >= PIN_INTENTOS) return cerrarSesionLocal("Pusiste mal el PIN 5 veces y se cerró la sesión. Ingresá con tu correo, contraseña y código.");
+    guardarPin({ ...reg, fallos });
+    e.target.reset();
+    $("#pin-aviso").textContent = `PIN incorrecto. Te quedan ${PIN_INTENTOS - fallos} intentos.`;
+    e.target.querySelector("input")?.focus();
+  });
+}
+function ocultarCandado() {
+  BLOQUEADA = false;
+  const c = $("#candado");
+  if (c) {
+    c.hidden = true;
+    c.innerHTML = "";
+  }
+  for (const s of ["header", "#cajon", "#aviso", "main", "footer"]) {
+    const el = $(s);
+    if (el) {
+      el.removeAttribute("inert");
+      el.removeAttribute("aria-hidden");
+    }
+  }
+}
+function desbloquear(primera) {
+  const yaAdentro = !$("#menu").hidden;
+  ocultarCandado();
+  ULTIMO_USO = Date.now();
+  iniciarCandado();
+  if (primera || !yaAdentro) entrar();
+  else iniciarPresencia();
+}
+function usoApp() {
+  if (!BLOQUEADA) ULTIMO_USO = Date.now();
+}
+function revisarInactividad() {
+  if (BLOQUEADA || !leerPin()) return;
+  if (Date.now() - ULTIMO_USO >= PIN_INACTIVO_MS) mostrarCandado();
+}
+function alCambiarVista() {
+  if (document.visibilityState === "hidden") return;
+  revisarInactividad();
+}
+function iniciarCandado() {
+  if (VIGIA) return;
+  for (const t of ["pointerdown", "keydown", "touchstart", "wheel"]) document.addEventListener(t, usoApp, { passive: true, capture: true });
+  document.addEventListener("visibilitychange", alCambiarVista);
+  window.addEventListener("pageshow", alCambiarVista);
+  VIGIA = setInterval(revisarInactividad, 15e3);
+}
+function pararCandado() {
+  if (VIGIA) clearInterval(VIGIA);
+  VIGIA = null;
+  for (const t of ["pointerdown", "keydown", "touchstart", "wheel"]) document.removeEventListener(t, usoApp, { capture: true });
+  document.removeEventListener("visibilitychange", alCambiarVista);
+  window.removeEventListener("pageshow", alCambiarVista);
 }
 const ESTADO_LINEA_ARQUEO = {
   cuadra: ["Cuadra", ""],
@@ -4258,6 +4442,8 @@ $("#salir").addEventListener("click", async () => {
   const { error } = await sb.auth.signOut();
   b.disabled = false;
   if (error) return aviso("No se pudo cerrar la sesión. Probá de nuevo.", "error");
+  pararCandado();
+  borrarPin();
   aviso("Sesión cerrada en este teléfono.");
   vistaIngreso();
 });
@@ -4265,4 +4451,7 @@ if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catc
 });
 const { data: inicio } = await sb.auth.getSession();
 if (inicio.session) segundoFactor();
-else vistaIngreso();
+else {
+  borrarPin();
+  vistaIngreso();
+}

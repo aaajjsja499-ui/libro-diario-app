@@ -956,3 +956,33 @@ th {
 #a-guardado table {
   margin: 0.4rem 0;
 }
+#candado {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+}
+#candado[hidden] {
+  display: none;
+}
+#candado .candado-caja {
+  width: 100%;
+  max-width: 20rem;
+  text-align: center;
+}
+#candado input {
+  font-size: 1.6rem;
+  letter-spacing: .4em;
+  text-align: center;
+}
+#candado .secundario {
+  margin-top: 1rem;
+  background: none;
+  border: none;
+  color: #1f4e79;
+  text-decoration: underline;
+}
