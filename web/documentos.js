@@ -3,7 +3,6 @@ const FRECUENCIAS = { mensual: "mensual", quincenal: "quincenal", semanal: "sema
 export const gs = (n) => `Gs. ${Number(n ?? 0).toLocaleString("es-PY", { maximumFractionDigits: 0 })}`;
 export const fechaDoc = (f) => f ? String(f).slice(0, 10).split("-").reverse().join("/") : "-";
 const pctDoc = (x, dec = 2) => x === null || x === void 0 ? "-" : `${(Number(x) * 100).toLocaleString("es-PY", { minimumFractionDigits: 0, maximumFractionDigits: dec })}%`;
-const textoCi = (c) => c?.ci_ultimos3 ? `terminada en ${c.ci_ultimos3}` : "sin dato";
 const textoDomicilio = (c) => [c?.direccion, c?.barrio, c?.ciudad].filter((x) => x && String(x).trim()).join(", ") || "-";
 export const nombreArchivo = (base, persona) => `${base}-${String(persona ?? "cliente").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "cliente"}.pdf`;
 export function lineasRecibo(d) {
@@ -16,7 +15,6 @@ export function lineasRecibo(d) {
   if (d.registrado_en) filas.push(["par", "Registrado", `${fechaDoc(d.registrado_en)} ${String(d.registrado_en).slice(11, 16)}`]);
   filas.push(["raya"]);
   filas.push(["par", "Cliente", d.cliente?.nombre ?? "-"]);
-  filas.push(["par", d.cliente?.tipo_documento === "CI" || !d.cliente?.tipo_documento ? "CI" : d.cliente.tipo_documento, textoCi(d.cliente)]);
   if (d.cliente?.carpeta) filas.push(["par", "Carpeta", d.cliente.carpeta]);
   filas.push(["par", "Préstamo", `${d.prestamo?.referencia ?? "-"}, ${gs(d.prestamo?.monto)}`]);
   if (d.prestamo?.entregado_el) filas.push(["par", "Entregado el", fechaDoc(d.prestamo.entregado_el)]);
@@ -136,7 +134,7 @@ export function textosContrato(d) {
       ["Prestamista (nombre)", "______________________________________"],
       ["Prestamista (CI N°)", "____________________"],
       ["Prestatario", c.nombre ?? "-"],
-      ["CI N° (completar a mano)", `____________________  (${textoCi(c)})`],
+      ["CI N° (completar a mano)", "____________________"],
       ["Carpeta N°", c.carpeta ?? "-"],
       ["Domicilio", textoDomicilio(c)]
     ],
