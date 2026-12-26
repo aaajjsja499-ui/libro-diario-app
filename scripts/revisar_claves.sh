@@ -8,7 +8,7 @@ cd "$RAIZ" || { echo "No existe la carpeta $RAIZ"; exit 2; }
 
 PROYECTO_PRUEBAS="phnvrktdlzpbgfkusjke"
 CLAVE_PUBLICABLE="sb_publishable_fT9EkZdN3H5SCJsfPW7N6Q_YzoJgJ6Z"
-PERMITIDOS_WEB="app.js config.js documentos.js estilos.css icono.svg index.html manifest.webmanifest sw.js vendor/jspdf-2.5.2.min.js"
+PERMITIDOS_WEB="app.js config.js documentos.js estilos.css icono.svg index.html manifest.webmanifest sw.js vendor/jspdf-2.5.2.min.js xlsx.js"
 ESTE_SCRIPT="scripts/revisar_claves.sh"
 
 fallas=0

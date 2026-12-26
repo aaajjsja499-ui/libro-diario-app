@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.120.0";
 import { SUPABASE_CLAVE_PUBLICABLE, SUPABASE_URL } from "./config.js";
+import { libroXlsx } from "./xlsx.js";
 const sb = createClient(SUPABASE_URL, SUPABASE_CLAVE_PUBLICABLE);
 const $ = (s, r = document) => r.querySelector(s);
 const contenido = $("#contenido");
@@ -679,6 +680,7 @@ async function vistaInicio() {
   });
   $("#i-retiros").hidden = !pu?.retiros;
   $("#i-usuarios").hidden = !pu?.usuarios;
+  $("#i-excel").hidden = !pu?.usuarios;
   $("#i-cliente").addEventListener("click", () => {
     marcarMenu("clientes");
     vistaAltaCliente().catch((err) => aviso(err.message, "error"));
@@ -1383,7 +1385,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.49";
+export const VERSION_APP = "0.50";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -3137,6 +3139,240 @@ async function vistaLoCobrado(clave = "mes") {
     vistaLoCobrado(b.dataset.p).catch((err) => aviso(err.message, "error"));
   }));
 }
+const ORIGEN_EXCEL = { nuevo: "Nuevo", migrado: "Migrado", reconstruido: "Migrado sin plan original" };
+const TIPO_COBRO_EXCEL = {
+  cobro: "Cobro",
+  anulacion: "Anulación de un pago (resta)",
+  recuperacion: "Recuperación",
+  anulacion_recuperacion: "Anulación de una recuperación (resta)"
+};
+const NOTA_GASTO_EXCEL = {
+  correccion: "Corrección de un gasto anterior",
+  corregido: "Se corrigió después",
+  reemplazo: "Reemplaza un gasto corregido"
+};
+const nombreFormaExcel = (f) => f ? FORMAS.find(([k]) => k === f)?.[1] ?? f : "";
+export function hojasExcel(r) {
+  const lista = (k) => Array.isArray(r?.[k]) ? r[k] : [];
+  const sinPlan = ORIGEN_EXCEL.reconstruido;
+  const prestamos = {
+    nombre: "Préstamos",
+    columnas: [
+      { titulo: "Código", tipo: "texto", ancho: 11 },
+      { titulo: "Cliente", tipo: "texto", ancho: 26 },
+      { titulo: "Estado", tipo: "texto", ancho: 15 },
+      { titulo: "Cálculo", tipo: "texto", ancho: 10 },
+      { titulo: "Fecha de entrega", tipo: "fecha", ancho: 12 },
+      { titulo: "Capital entregado", tipo: "numero" },
+      { titulo: "Cuotas", tipo: "entero", ancho: 8 },
+      { titulo: "Valor de la cuota", tipo: "numero" },
+      { titulo: "Saldo de capital", tipo: "numero" },
+      { titulo: "Días de atraso", tipo: "entero", ancho: 9 },
+      { titulo: "Origen", tipo: "texto", ancho: 24 }
+    ],
+    filas: lista("prestamos").map((p) => [
+      p.codigo,
+      p.cliente,
+      ESTADOS[p.estado] ?? p.estado,
+      p.modo === "cuota" ? "Por cuota" : "Por tasa",
+      p.fecha_entrega,
+      p.capital_entregado,
+      p.cuotas,
+      p.valor_cuota,
+      p.saldo_capital,
+      p.dias_atraso,
+      ORIGEN_EXCEL[p.origen] ?? p.origen
+    ]),
+    totales: [{ col: 5, tipo: "sumasi", colCriterio: 10, distintoDe: sinPlan }, { col: 8, tipo: "suma" }]
+  };
+  const cuotas = {
+    nombre: "Cuotas",
+    columnas: [
+      { titulo: "Código", tipo: "texto", ancho: 11 },
+      { titulo: "Cliente", tipo: "texto", ancho: 26 },
+      { titulo: "Cálculo", tipo: "texto", ancho: 10 },
+      { titulo: "Cuota", tipo: "entero", ancho: 7 },
+      { titulo: "Vencimiento", tipo: "fecha", ancho: 12 },
+      { titulo: "Valor de la cuota", tipo: "numero" },
+      { titulo: "Capital", tipo: "numero" },
+      { titulo: "Seguro", tipo: "numero" },
+      { titulo: "Interés", tipo: "numero" },
+      { titulo: "Lo pagado", tipo: "numero" },
+      { titulo: "Saldo", tipo: "numero" },
+      { titulo: "Origen", tipo: "texto", ancho: 24 },
+      { titulo: "Nota", tipo: "texto", ancho: 48 }
+    ],
+    filas: lista("cuotas").map((q) => [
+      q.codigo,
+      q.cliente,
+      q.modo === "cuota" ? "Por cuota" : "Por tasa",
+      q.nro,
+      q.vencimiento,
+      q.cuota,
+      q.capital,
+      q.seguro,
+      q.interes,
+      q.pagado,
+      q.saldo,
+      ORIGEN_EXCEL[q.origen] ?? q.origen,
+      q.modo === "tasa" ? "Por tasa el interés corre por días: el saldo es lo pendiente hoy de cada cuota vencida." : ""
+    ]),
+    totales: [{ col: 9, tipo: "sumasi", colCriterio: 11, distintoDe: sinPlan }, { col: 10, tipo: "suma" }]
+  };
+  const cob = lista("cobros");
+  const hayOtros = cob.some((c) => Number(c.otros ?? 0) !== 0);
+  const colsCobro = [
+    { titulo: "Fecha", tipo: "fecha", ancho: 12 },
+    { titulo: "Código", tipo: "texto", ancho: 11 },
+    { titulo: "Cliente", tipo: "texto", ancho: 26 },
+    { titulo: "Tipo", tipo: "texto", ancho: 22 },
+    { titulo: "Entró a la cuenta", tipo: "numero" },
+    { titulo: "Capital", tipo: "numero" },
+    { titulo: "Interés", tipo: "numero" },
+    { titulo: "Seguro", tipo: "numero" },
+    { titulo: "Mora", tipo: "numero" },
+    { titulo: "Comisión de envío", tipo: "numero" },
+    { titulo: "A favor del cliente", tipo: "numero" },
+    { titulo: "Recuperado", tipo: "numero" },
+    ...hayOtros ? [{ titulo: "Otros", tipo: "numero" }] : [],
+    { titulo: "Forma de pago", tipo: "texto", ancho: 14 },
+    { titulo: "Cuenta", tipo: "texto", ancho: 18 },
+    { titulo: "Quién", tipo: "texto", ancho: 22 }
+  ];
+  const cobros = {
+    nombre: "Cobros",
+    columnas: colsCobro,
+    filas: cob.map((c) => [
+      c.fecha,
+      c.codigo,
+      c.cliente,
+      TIPO_COBRO_EXCEL[c.tipo] ?? c.tipo,
+      c.entro,
+      c.capital,
+      c.interes,
+      c.seguro,
+      c.mora,
+      c.comision,
+      c.a_favor,
+      c.recuperado,
+      ...hayOtros ? [c.otros] : [],
+      nombreFormaExcel(c.forma),
+      c.cuenta,
+      c.quien
+    ]),
+    totales: Array.from({ length: hayOtros ? 9 : 8 }, (_, i) => ({ col: 4 + i, tipo: "suma" }))
+  };
+  const gastos = {
+    nombre: "Gastos",
+    columnas: [
+      { titulo: "Fecha", tipo: "fecha", ancho: 12 },
+      { titulo: "Concepto", tipo: "texto", ancho: 24 },
+      { titulo: "Descripción", tipo: "texto", ancho: 36 },
+      { titulo: "Monto", tipo: "numero" },
+      { titulo: "Forma de pago", tipo: "texto", ancho: 14 },
+      { titulo: "Cuenta", tipo: "texto", ancho: 18 },
+      { titulo: "Quién", tipo: "texto", ancho: 22 },
+      { titulo: "Nota", tipo: "texto", ancho: 30 }
+    ],
+    filas: lista("gastos").map((g) => [
+      g.fecha,
+      g.concepto,
+      g.descripcion,
+      g.monto,
+      nombreFormaExcel(g.forma),
+      g.cuenta,
+      g.quien,
+      NOTA_GASTO_EXCEL[g.nota] ?? ""
+    ]),
+    totales: [{ col: 3, tipo: "suma" }]
+  };
+  const clientes = {
+    nombre: "Clientes",
+    columnas: [
+      { titulo: "Nombre", tipo: "texto", ancho: 28 },
+      { titulo: "Barrio", tipo: "texto", ancho: 20 },
+      { titulo: "Ciudad", tipo: "texto", ancho: 18 },
+      { titulo: "Préstamos activos", tipo: "entero", ancho: 10 },
+      { titulo: "Capital en la calle", tipo: "numero" }
+    ],
+    filas: lista("clientes").map((c) => [c.nombre, c.barrio, c.ciudad, c.activos, c.capital]),
+    totales: [{ col: 3, tipo: "suma" }, { col: 4, tipo: "suma" }]
+  };
+  return [prestamos, cuotas, cobros, gastos, clientes];
+}
+export function controlesExcel(r) {
+  const cob = Array.isArray(r?.cobros) ? r.cobros : [];
+  const gas = Array.isArray(r?.gastos) ? r.gastos : [];
+  const problemas = [];
+  const noCuadra = cob.filter((c) => c.cuadra === false).length;
+  if (noCuadra) problemas.push(`${noCuadra} ${noCuadra === 1 ? "cobro no cuadra" : "cobros no cuadran"} con lo que entró a la cuenta`);
+  if (cob.reduce((s, c) => s + Number(c.entro ?? 0), 0) !== Number(r?.cobros_total ?? 0)) problemas.push("el total de cobros no coincide con la base");
+  if (gas.reduce((s, g) => s + Number(g.monto ?? 0), 0) !== Number(r?.gastos_total ?? 0)) problemas.push("el total de gastos no coincide con la base");
+  return problemas;
+}
+const PERIODOS_EXCEL = [["mes", "Este mes"], ["mes_pasado", "Mes pasado"], ["anio", "Este año"]];
+function rangoExcel(clave, hoy = hoyLocal()) {
+  if (clave === "anio") return { desde: `${hoy.slice(0, 4)}-01-01`, hasta: hoy };
+  return rangoPeriodo(clave, hoy);
+}
+async function vistaExcel() {
+  const { desde, hasta } = rangoExcel("mes");
+  contenido.innerHTML = `<h2>Bajar Excel</h2>
+    <p class="pista">Un archivo con cinco hojas: préstamos, cuotas, cobros, gastos y clientes. Préstamos, cuotas y clientes salen como están hoy; cobros y gastos, del período que elijas.</p>
+    <p class="botones" id="x-periodos">${PERIODOS_EXCEL.map(([k, t]) => `<button type="button" data-p="${k}" class="${k === "mes" ? "" : "secundario"}">${t}</button>`).join("")}</p>
+    <form id="f-excel" class="formulario">
+      <label>Desde<input name="desde" type="date" required value="${esc(desde)}" max="${esc(hasta)}"></label>
+      <label>Hasta<input name="hasta" type="date" required value="${esc(hasta)}" max="${esc(hasta)}"></label>
+      <button type="submit" id="x-bajar">Bajar Excel</button>
+    </form>
+    <div id="x-resultado"></div>
+    <p class="pista" id="x-privado">El archivo tiene los nombres y barrios de tus clientes. Guardalo en un lugar seguro y no lo compartas.</p>`;
+  const f = $("#f-excel");
+  contenido.querySelectorAll("#x-periodos button").forEach((b) => b.addEventListener("click", () => {
+    const rg = rangoExcel(b.dataset.p);
+    f.elements.desde.value = rg.desde;
+    f.elements.hasta.value = rg.hasta;
+    contenido.querySelectorAll("#x-periodos button").forEach((o) => o.classList.toggle("secundario", o !== b));
+  }));
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    aviso("");
+    const d = f.elements.desde.value, h = f.elements.hasta.value, boton = $("#x-bajar");
+    if (!d || !h) return aviso("Elegí las fechas desde y hasta.", "error");
+    if (d > h) return aviso("La fecha desde no puede ser posterior a la fecha hasta.", "error");
+    boton.disabled = true;
+    const res = $("#x-resultado");
+    res.innerHTML = `<p class="pista">Armando el archivo…</p>`;
+    try {
+      const r = await leer(sb.rpc("exportar_excel", { p_desde: d, p_hasta: h }));
+      const problemas = controlesExcel(r);
+      if (problemas.length) {
+        res.innerHTML = `<p class="alerta a-rojo" id="x-no-cuadra">No bajé el archivo: ${esc(problemas.join("; "))}. Avisame para revisarlo.</p>`;
+        return;
+      }
+      const hojas = hojasExcel(r);
+      const bytes = libroXlsx(hojas, { titulo: `FinPrest del ${fechaCorta(d)} al ${fechaCorta(h)}`, autor: r.quien ?? "" });
+      const nombre = `FinPrest_${d}_al_${h}.xlsx`;
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = nombre;
+      a.hidden = true;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 6e4);
+      const cuenta = hojas.map((x) => `<span>${esc(x.nombre)}</span><span>${x.filas.length}</span>`).join("");
+      res.innerHTML = `<p class="alerta a-verde" id="x-listo">Listo: ${esc(nombre)}. Lo encontrás en las descargas del teléfono.</p>
+        <div class="datos" id="x-filas">${cuenta}</div>`;
+    } catch (err) {
+      res.innerHTML = "";
+      aviso(err.message, "error");
+    } finally {
+      boton.disabled = false;
+    }
+  });
+}
 const PISTAS_CUENTA = {
   "5.2.13": "Nafta, peajes, pasajes y traslados del negocio.",
   "5.2.08": "Viáticos y comunicaciones para cobrar.",
@@ -4415,7 +4651,7 @@ async function confirmarAjusteArqueo(a, boton) {
     boton.disabled = false;
   }
 }
-const VISTAS = { retiros: vistaRetiros, usuarios: vistaUsuarios, ajustes_mora: vistaAjustesMora, lo_cobrado: vistaLoCobrado, inicio: vistaInicio, cobros: vistaCobros, prestamos: vistaPrestamos, clientes: vistaClientes, caja: vistaCaja, copia: vistaCopia };
+const VISTAS = { excel: vistaExcel, retiros: vistaRetiros, usuarios: vistaUsuarios, ajustes_mora: vistaAjustesMora, lo_cobrado: vistaLoCobrado, inicio: vistaInicio, cobros: vistaCobros, prestamos: vistaPrestamos, clientes: vistaClientes, caja: vistaCaja, copia: vistaCopia };
 function marcarMenu(nombre) {
   document.querySelectorAll("#menu button[data-vista]").forEach((b) => b.classList.toggle("activo", b.dataset.vista === nombre));
 }
@@ -4480,8 +4716,12 @@ const ACCIONES_MENU = {
   "i-usuarios": () => {
     marcarMenu("inicio");
     return vistaUsuarios();
-  }
+  },
   // v0.45
+  "i-excel": () => {
+    marcarMenu("inicio");
+    return vistaExcel();
+  }
 };
 function abrirCajon() {
   $("#cajon").hidden = false;
