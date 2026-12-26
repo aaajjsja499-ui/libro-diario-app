@@ -573,6 +573,7 @@ async function vistaInicio() {
     // v0.45: ajustes de arqueo que esperan la confirmacion de este usuario
   ]);
   const pu = await leer(sb.rpc("permisos_usuarios")).catch(() => null);
+  const pComp = await leerEspacioComp();
   const diasDe = new Map((Array.isArray(vencen) ? vencen : []).map((v) => [v.prestamo_id, v]));
   const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
   const totalCaja = saldos.reduce((s, x) => s + Number(x ?? 0), 0);
@@ -654,6 +655,15 @@ async function vistaInicio() {
     "",
     true
   ) : ""}
+      ${pComp?.rol && (Number(pComp.faltan) > 0 || pComp.estado !== "ok") ? tarea(
+    "i-tarea-comp",
+    Number(pComp.faltan) > 0 ? `Comprobantes que faltan (${pComp.faltan})` : "Espacio para fotos",
+    pComp.estado === "lleno" ? "El espacio para fotos está lleno: no se cargan fotos nuevas." : pComp.estado === "aviso" ? `El espacio para fotos está al ${Number(pComp.porcentaje).toLocaleString("es-PY")}%.` : "Entregas y cobros por transferencia, depósito o giro sin la foto del comprobante.",
+    Number(pComp.faltan) > 0 ? "Cargar" : "Ver",
+    "i-ver-comp",
+    "",
+    pComp.estado !== "ok"
+  ) : ""}
       ${porAprobar.length || porEntregar.length ? "" : `<p class="pista">No hay solicitudes esperando ni préstamos esperando la entrega.</p>`}
     </div>
     <h3>Crear</h3>
@@ -681,6 +691,11 @@ async function vistaInicio() {
   $("#i-retiros").hidden = !pu?.retiros;
   $("#i-usuarios").hidden = !pu?.usuarios;
   $("#i-excel").hidden = !pu?.usuarios;
+  $("#i-comprobantes").hidden = !pComp?.rol;
+  $("#i-ver-comp")?.addEventListener("click", () => {
+    marcarMenu("inicio");
+    vistaComprobantes().catch((err) => aviso(err.message, "error"));
+  });
   $("#i-cliente").addEventListener("click", () => {
     marcarMenu("clientes");
     vistaAltaCliente().catch((err) => aviso(err.message, "error"));
@@ -851,10 +866,13 @@ async function vistaPrestamo(pr, opciones = {}) {
     <div id="historial"><p class="pista">Leyendo…</p></div>
     <h3>Constancias</h3>
     <div id="constancias"><p class="pista">Leyendo…</p></div>
-    ${din || par ? `<h3>Documentos</h3><div id="documentos"><p class="pista">Leyendo…</p></div>` : ""}`;
+    ${din || par ? `<h3>Documentos</h3><div id="documentos"><p class="pista">Leyendo…</p></div>` : ""}
+    <section><h3>Comprobantes</h3>
+    <div id="comprobantes-prestamo"><p class="pista">Leyendo…</p></div></section>`;
   cargarHistorial(pr);
   cargarConstancias(pr);
   if (din || par) cargarDocumentos(p, !!par);
+  cargarComprobantesPrestamo(pr);
   $("#volver").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
   $("#ir-ficha")?.addEventListener("click", () => vistaFicha(p.cliente_id).catch((err) => aviso(err.message, "error")));
   const acc = $("#acciones");
@@ -1385,7 +1403,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.52";
+export const VERSION_APP = "0.53";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -3933,6 +3951,216 @@ async function usuarioSesion() {
   const { data } = await sb.auth.getSession();
   return data?.session?.user?.id ?? "sin-usuario";
 }
+const COMP_OBJETIVO = 110 * 1024;
+const COMP_TOPE = 300 * 1024;
+const NOMBRE_FORMA = { transferencia: "Transferencia", deposito: "Depósito", giro: "Giro" };
+const NOMBRE_MOV = { entrega: "Entrega", cobro: "Cobro" };
+const cargaComprobante = /* @__PURE__ */ new Map();
+export async function achicarFoto(archivo, { lado = 1280, objetivo = COMP_OBJETIVO, tope = COMP_TOPE } = {}) {
+  if (!archivo || !String(archivo.type ?? "").startsWith("image/")) throw new Error("Elegí una foto (imagen).");
+  let img;
+  try {
+    img = await createImageBitmap(archivo, { imageOrientation: "from-image" });
+  } catch {
+    throw new Error("No se pudo abrir esa imagen. Probá con otra foto o una captura de pantalla.");
+  }
+  for (const l of [lado, 1e3, 800]) {
+    const k = Math.min(1, l / Math.max(img.width, img.height));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(img.width * k));
+    c.height = Math.max(1, Math.round(img.height * k));
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    for (const q of [0.72, 0.62, 0.52, 0.42]) {
+      const b = await new Promise((r) => c.toBlob(r, "image/jpeg", q));
+      if (b && b.size <= objetivo) return { blob: b, ancho: c.width, alto: c.height };
+      if (b && b.size <= tope && q === 0.42 && l === 800) return { blob: b, ancho: c.width, alto: c.height };
+    }
+  }
+  throw new Error("La foto sigue pesando demasiado aun achicada. Probá con una captura de pantalla del comprobante.");
+}
+export async function huellaArchivo(blob) {
+  const d = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  return [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+const leerEspacioComp = () => leer(sb.rpc("comprobantes_espacio")).catch(() => null);
+function textoEspacio(e) {
+  if (!e) return "";
+  const pct2 = Number(e.porcentaje ?? 0).toLocaleString("es-PY");
+  if (e.estado === "lleno") return `<p class="alerta a-rojo">El espacio para fotos está al ${pct2}%. Desde el ${e.freno_pct}% no se cargan fotos nuevas hasta liberar espacio.</p>`;
+  if (e.estado === "aviso") return `<p class="alerta a-ambar">El espacio para fotos está al ${pct2}%. Al ${e.freno_pct}% se frenan las cargas nuevas.</p>`;
+  return `<p class="pista">Espacio usado: ${pct2}% (${fmt(Math.round(Number(e.usado ?? 0) / 1024))} KB de ${fmt(Math.round(Number(e.limite ?? 0) / 1048576))} MB).</p>`;
+}
+const filaComprobante = (m, conCliente = true) => `<tr class="clic" data-cmd="${esc(m.command_id)}">
+  <td>${esc(fecha(m.fecha))}${conCliente ? `<br><span class="pista-chica">${esc(m.cliente ?? "-")}</span>` : ""}</td>
+  <td>${esc(NOMBRE_MOV[m.movimiento] ?? m.movimiento)}<br><span class="pista-chica">${esc(NOMBRE_FORMA[m.forma] ?? m.forma)}</span></td>
+  <td class="n">${fmt(m.monto)}</td>
+  <td>${m.comprobante_id ? `<span class="t-verde">Con foto</span>` : `<span class="t-ambar">Falta</span>`}</td></tr>`;
+const tablaComprobantes = (l, conCliente = true) => `<table><thead><tr><th>Fecha</th><th>Movimiento</th><th class="n">Monto</th><th>Foto</th></tr></thead>
+  <tbody>${l.map((m) => filaComprobante(m, conCliente)).join("")}</tbody></table>`;
+async function vistaComprobantes(todos = false) {
+  const [lista, e] = await Promise.all([leer(sb.rpc("comprobantes_movimientos", { p_solo_faltantes: !todos })), leerEspacioComp()]);
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Inicio</button></p>
+    <h2>Comprobantes</h2>
+    <p class="pista">Foto del comprobante de cada entrega y cada cobro por transferencia, depósito o giro. El efectivo no lleva. Cada foto se guarda 2 años desde el movimiento.</p>
+    ${textoEspacio(e)}
+    <p class="botones"><button type="button" class="${todos ? "secundario" : ""}" id="c-faltan">Faltan</button>
+      <button type="button" class="${todos ? "" : "secundario"}" id="c-todos">Todos</button></p>
+    ${lista.length === 0 ? `<p class="pista">${todos ? "No hay entregas ni cobros que lleven comprobante." : "No falta ningún comprobante."}</p>` : tablaComprobantes(lista)}`;
+  $("#volver").addEventListener("click", () => mostrar("inicio"));
+  $("#c-faltan").addEventListener("click", () => vistaComprobantes(false).catch((err) => aviso(err.message, "error")));
+  $("#c-todos").addEventListener("click", () => vistaComprobantes(true).catch((err) => aviso(err.message, "error")));
+  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaComprobante(tr.dataset.cmd, () => vistaComprobantes(todos)).catch((err) => aviso(err.message, "error"))));
+}
+async function vistaComprobante(cmd, volver) {
+  const [todos, historial, e] = await Promise.all([
+    leer(sb.rpc("comprobantes_movimientos")),
+    leer(sb.rpc("comprobantes_de_movimiento", { p_command_id: cmd })),
+    leerEspacioComp()
+  ]);
+  const m = todos.find((x) => x.command_id === cmd);
+  if (!m) {
+    aviso("No se encontró ese movimiento.", "error");
+    return volver();
+  }
+  const max = Number(e?.max_por_movimiento ?? 3);
+  const n = historial.length;
+  const reemplazo = n > 0;
+  const puede = Boolean(e?.puede_cargar) && n < max;
+  const porQue = !e?.rol ? "Cargan comprobantes el Administrador, el Supervisor y el Operador." : !e?.segundo_factor ? "Para cargar hace falta el segundo factor. Volvé a entrar." : e?.estado === "lleno" ? "El espacio para fotos está lleno: no se cargan fotos nuevas." : n >= max ? `Este movimiento ya tiene ${max} fotos (la primera y dos reemplazos). No se aceptan más.` : "";
+  const quien2 = (h) => h.es_vos ? "Vos" : h.correo ?? (h.rol ? `Otro usuario (${h.rol})` : "Otro usuario");
+  contenido.innerHTML = `
+    <p><button class="secundario" id="volver">← Volver</button></p>
+    <h2>Comprobante de ${esc((NOMBRE_MOV[m.movimiento] ?? m.movimiento).toLowerCase())}</h2>
+    <div class="datos">
+      <span>Cliente</span><span>${esc(m.cliente ?? "-")}</span>
+      <span>Fecha</span><span>${esc(fecha(m.fecha))}</span>
+      <span>Forma</span><span>${esc(NOMBRE_FORMA[m.forma] ?? m.forma)}</span>
+      <span>Monto</span><span>${fmt(m.monto)}</span>
+      ${m.vence_el ? `<span>Se guarda hasta</span><span>${esc(fecha(m.vence_el))}</span>` : ""}
+    </div>
+    ${m.prestamo_id ? `<p><button type="button" class="secundario" id="c-prestamo">Ver el préstamo</button></p>` : ""}
+    <h3>Foto</h3>
+    <div id="c-foto">${m.comprobante_id ? `<p class="pista">Leyendo la foto…</p>` : `<p class="alerta a-ambar">Falta la foto del comprobante.</p>`}</div>
+    ${n > 1 ? `<h3>Historial de fotos</h3><ul class="historial">${historial.map((h) => `<li>
+      <strong>${h.vigente ? "Vigente" : "Reemplazada"}</strong> · ${esc(fechaHora(h.registrado_en))} · ${esc(quien2(h))}
+      ${h.motivo ? `<br><span class="pista-chica">Motivo del reemplazo: ${esc(h.motivo)}</span>` : ""}
+      ${h.vigente ? "" : `<br><button type="button" class="secundario chico" data-ver="${esc(h.ruta)}">Ver esta foto</button>`}</li>`).join("")}</ul>` : ""}
+    <h3>${reemplazo ? "Reemplazar la foto" : "Cargar la foto"}</h3>
+    ${puede ? `<form id="c-form">
+      <label>Foto del comprobante <input type="file" name="foto" accept="image/*" required></label>
+      <div id="c-vista"></div>
+      ${reemplazo ? `<label>Motivo del reemplazo <textarea name="motivo" maxlength="300" required placeholder="Por qué se cambia la foto (al menos ${MOTIVO_MIN} letras)"></textarea></label>
+        <p class="pista">La foto actual no se borra: queda en el historial como reemplazada. ${max - n === 1 ? "Queda 1 reemplazo" : `Quedan ${max - n} reemplazos`}.</p>` : ""}
+      <button type="submit" id="c-guardar" disabled>Guardar comprobante</button>
+    </form>` : `<p class="pista">${esc(porQue)}</p>`}`;
+  $("#volver").addEventListener("click", () => volver().catch((err) => aviso(err.message, "error")));
+  $("#c-prestamo")?.addEventListener("click", () => {
+    marcarMenu("prestamos");
+    vistaPrestamo(m.prestamo_id).catch((err) => aviso(err.message, "error"));
+  });
+  if (m.comprobante_id) mostrarFotoComprobante($("#c-foto"), m.ruta, quien2(historial.find((h) => h.vigente) ?? {}), historial.find((h) => h.vigente)?.registrado_en);
+  contenido.querySelectorAll("[data-ver]").forEach((b) => b.addEventListener("click", () => abrirFotoComprobante(b.dataset.ver)));
+  const form = $("#c-form");
+  if (!form) return;
+  const clave = `${cmd}`;
+  form.querySelector("[name=foto]").addEventListener("change", async () => {
+    const boton = $("#c-guardar");
+    boton.disabled = true;
+    $("#c-vista").innerHTML = `<p class="pista">Achicando la foto…</p>`;
+    try {
+      const { blob } = await achicarFoto(form.querySelector("[name=foto]").files[0]);
+      const sha = await huellaArchivo(blob);
+      const previa = cargaComprobante.get(clave);
+      cargaComprobante.set(clave, { blob, sha, registro: previa?.sha === sha ? previa.registro : crypto.randomUUID() });
+      const url = URL.createObjectURL(blob);
+      $("#c-vista").innerHTML = `<img class="comprobante-foto" src="${url}" alt="Foto achicada del comprobante">
+        <p class="pista">Lista para guardar: ${fmt(Math.round(blob.size / 1024))} KB.</p>`;
+      boton.disabled = false;
+    } catch (err) {
+      cargaComprobante.delete(clave);
+      $("#c-vista").innerHTML = `<p class="alerta a-rojo">${esc(err.message)}</p>`;
+    }
+  });
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const boton = $("#c-guardar");
+    const c = cargaComprobante.get(clave);
+    if (!c) return aviso("Elegí la foto primero.", "error");
+    const motivo = reemplazo ? String(form.querySelector("[name=motivo]").value ?? "").trim() : null;
+    if (reemplazo && motivo.length < MOTIVO_MIN) return aviso(`Escribí el motivo del reemplazo (al menos ${MOTIVO_MIN} letras).`, "error");
+    boton.disabled = true;
+    try {
+      await guardarComprobante(e?.negocio, cmd, c, motivo);
+      cargaComprobante.delete(clave);
+      aviso(reemplazo ? "Foto reemplazada. La anterior quedó en el historial." : "Comprobante guardado.");
+      await vistaComprobante(cmd, volver);
+    } catch (err) {
+      aviso(err.message, "error");
+      boton.disabled = false;
+    }
+  });
+}
+async function guardarComprobante(negocio, cmd, c, motivo) {
+  if (!negocio) throw new Error("No se pudo saber el negocio de la sesión. Volvé a entrar.");
+  const ruta = `${negocio}/${c.sha}.jpg`;
+  const { error: errSubir } = await sb.storage.from("comprobantes").upload(ruta, c.blob, { contentType: "image/jpeg", upsert: false });
+  if (errSubir && !/exist|duplicate/i.test(`${errSubir.message} ${errSubir.error ?? ""} ${errSubir.statusCode ?? ""}`)) {
+    throw new Error(/row-level|policy|security/i.test(errSubir.message ?? "") ? "No se pudo subir la foto: falta permiso, segundo factor o espacio." : `No se pudo subir la foto: ${errSubir.message}`);
+  }
+  const { data, error } = await sb.rpc("registrar_comprobante", {
+    p_command_id: cmd,
+    p_sha256: c.sha,
+    p_bytes: c.blob.size,
+    p_motivo: motivo,
+    p_registro_id: c.registro
+  });
+  if (error) throw new Error(error.message);
+  return data;
+}
+async function enlaceFoto(ruta) {
+  const { data, error } = await sb.storage.from("comprobantes").createSignedUrl(ruta, 300);
+  if (error || !data?.signedUrl) throw new Error("No se pudo abrir la foto.");
+  return data.signedUrl;
+}
+async function mostrarFotoComprobante(lugar, ruta, quien2, cuando) {
+  try {
+    const url = await enlaceFoto(ruta);
+    if (!lugar.isConnected) return;
+    lugar.innerHTML = `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="comprobante-foto" src="${esc(url)}" alt="Foto del comprobante"></a>
+      <p class="pista">Cargada por ${esc(quien2)}${cuando ? ` el ${esc(fechaHora(cuando))}` : ""}. Tocala para verla grande.</p>`;
+  } catch (err) {
+    if (lugar.isConnected) lugar.innerHTML = `<p class="alerta a-ambar">${esc(err.message)}</p>`;
+  }
+}
+async function abrirFotoComprobante(ruta) {
+  try {
+    window.open(await enlaceFoto(ruta), "_blank", "noopener");
+  } catch (err) {
+    aviso(err.message, "error");
+  }
+}
+async function cargarComprobantesPrestamo(pr) {
+  const lugar = $("#comprobantes-prestamo");
+  if (!lugar) return;
+  let filas;
+  try {
+    filas = await leer(sb.rpc("comprobantes_movimientos", { p_prestamo_id: pr }));
+  } catch {
+    lugar.closest("section")?.remove();
+    return;
+  }
+  if (!lugar.isConnected) return;
+  if (!filas.length) {
+    lugar.innerHTML = `<p class="pista">Ninguna entrega ni cobro de este préstamo lleva comprobante (todo en efectivo o sin forma guardada).</p>`;
+    return;
+  }
+  lugar.innerHTML = tablaComprobantes(filas, false);
+  lugar.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaComprobante(tr.dataset.cmd, () => vistaPrestamo(pr)).catch((err) => aviso(err.message, "error"))));
+}
 async function vistaRetiros() {
   const [l, per, lista, uid] = await Promise.all([leer(sb.rpc("retiros_capital_lista")), leer(sb.rpc("permisos_usuarios")), cajas(), usuarioSesion()]);
   const conf = leerConfirmaciones();
@@ -4763,6 +4991,10 @@ const ACCIONES_MENU = {
   "i-excel": () => {
     marcarMenu("inicio");
     return vistaExcel();
+  },
+  "i-comprobantes": () => {
+    marcarMenu("inicio");
+    return vistaComprobantes();
   }
 };
 function abrirCajon() {

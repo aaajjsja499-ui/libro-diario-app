@@ -1007,3 +1007,20 @@ a.boton.secundario:first-child {
   align-items: center;
   margin-left: .3rem;
 }
+.pista-chica {
+  font-size: .8rem;
+  color: var(--suave);
+  font-weight: 400;
+}
+.comprobante-foto {
+  display: block;
+  max-width: 100%;
+  max-height: 60vh;
+  margin: .4rem 0;
+  border-radius: .6rem;
+  box-shadow: var(--sombra);
+  background: #fff;
+}
+.historial button.chico {
+  margin-top: .3rem;
+}
