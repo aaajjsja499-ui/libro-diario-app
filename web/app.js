@@ -1385,7 +1385,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.50";
+export const VERSION_APP = "0.51";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -3373,6 +3373,43 @@ async function vistaExcel() {
     }
   });
 }
+async function vistaResumenNegocio() {
+  const r = await leer(sb.rpc("resumen_negocio"));
+  const n = (k) => Number(r[k] ?? 0);
+  const pct2 = (v) => v === null || v === void 0 ? null : `${Number(v).toLocaleString("es-PY", { maximumFractionDigits: 1 })}%`;
+  const riesgo = n("cartera_riesgo");
+  const resultado = n("resultado_mes");
+  const sinPasar = n("atrasados_sin_pasar");
+  const cuotas = n("vence_cuotas"), prs = n("vence_prestamos");
+  contenido.innerHTML = `<h2>Resumen del negocio</h2>
+    <p class="pista" id="r-hora">Al ${esc(fechaCorta(r.hoy))}, con lo registrado hasta ahora.</p>
+    <div class="datos" id="r-cifras">
+      <span>Saldo de caja</span><span id="r-caja">${fmt(r.caja)}</span>
+      <span>Cartera activa</span><span id="r-cartera">${fmt(r.cartera_activa)}</span>
+      <span>Cartera en riesgo</span><span id="r-riesgo">${fmt(riesgo)}${riesgo ? ` (${pct2(r.riesgo_pct)})` : ""}</span>
+      <span>Fondo de impagos</span><span id="r-fondo">${fmt(r.fondo)}</span>
+      <span>Cobertura del fondo</span><span id="r-cobertura">${r.cobertura_pct === null || r.cobertura_pct === void 0 ? "Sin cartera en riesgo" : `${pct2(r.cobertura_pct)} de lo atrasado`}</span>
+      <span>Resultado del mes</span><span id="r-resultado">${fmt(resultado)}</span>
+      <span>Vence en 7 días</span><span id="r-vence">${fmt(r.vence_monto)}</span></div>
+    ${sinPasar ? `<p class="alerta a-ambar" id="r-sin-pasar">${sinPasar === 1 ? "1 préstamo atrasado todavía figura" : `${sinPasar} préstamos atrasados todavía figuran`} al día en el libro, con ${fmt(r.atrasados_sin_pasar_capital)} de capital. Pasan a vencido cuando se abre Cobros de hoy, y ahí entran en la cartera en riesgo.</p>` : ""}
+    <p class="pista" id="r-explica-cartera">Cartera activa es el capital prestado que falta cobrar. En riesgo es la parte vencida o en cobro judicial.</p>
+    <p class="pista" id="r-explica-resultado">Resultado del ${esc(fechaCorta(r.mes_desde))} a hoy: entraron ${fmt(r.ingresos_mes)} de interés, mora y otros ingresos, y salieron ${fmt(r.egresos_mes)} de gastos, aporte al fondo e interés del banco. El capital prestado o devuelto no cuenta.</p>
+    ${n("ingresos_de_reconstruidos") ? `<p class="pista" id="r-reconstruidos">De esos ingresos, ${fmt(r.ingresos_de_reconstruidos)} vino de préstamos migrados sin el plan de cuotas original.</p>` : ""}
+    <p class="pista" id="r-explica-vence">${cuotas ? `Del ${esc(fechaCorta(r.vence_desde))} al ${esc(fechaCorta(r.vence_hasta))}: ${cuotas} ${cuotas === 1 ? "cuota" : "cuotas"} de ${prs} ${prs === 1 ? "préstamo" : "préstamos"}, lo que falta pagar de cada una.` : `Nada vence del ${esc(fechaCorta(r.vence_desde))} al ${esc(fechaCorta(r.vence_hasta))}.`} Lo ya atrasado está en Cobros de hoy.</p>
+    <p class="botones"><button id="r-cobrado">Ver lo cobrado del mes</button> <button id="r-cobros" class="secundario">Cobros de hoy</button> <button id="r-actualizar" class="secundario">Actualizar</button></p>`;
+  $("#r-cobrado").addEventListener("click", () => {
+    aviso("");
+    vistaLoCobrado("mes").catch((err) => aviso(err.message, "error"));
+  });
+  $("#r-cobros").addEventListener("click", () => {
+    aviso("");
+    mostrar("cobros");
+  });
+  $("#r-actualizar").addEventListener("click", () => {
+    aviso("");
+    vistaResumenNegocio().catch((err) => aviso(err.message, "error"));
+  });
+}
 const PISTAS_CUENTA = {
   "5.2.13": "Nafta, peajes, pasajes y traslados del negocio.",
   "5.2.08": "Viáticos y comunicaciones para cobrar.",
@@ -4688,6 +4725,11 @@ const ACCIONES_MENU = {
     marcarMenu("clientes");
     return vistaAltaCliente();
   },
+  "i-resumen": () => {
+    marcarMenu("inicio");
+    return vistaResumenNegocio();
+  },
+  // resumen del negocio
   "i-cobrado": () => {
     marcarMenu("inicio");
     return vistaLoCobrado();
