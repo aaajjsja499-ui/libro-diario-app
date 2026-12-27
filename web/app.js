@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.120.0";
 import { SUPABASE_CLAVE_PUBLICABLE, SUPABASE_URL } from "./config.js";
 import { libroXlsx } from "./xlsx.js";
+const VIENE_DE_INVITACION = /(^|[#&?])type=(invite|recovery)(&|$)/.test(globalThis.location?.hash ?? "");
 const sb = createClient(SUPABASE_URL, SUPABASE_CLAVE_PUBLICABLE);
 const $ = (s, r = document) => r.querySelector(s);
 const contenido = $("#contenido");
@@ -24,6 +25,27 @@ async function comando(operacion, command_id, datos, opciones = {}) {
       apikey: SUPABASE_CLAVE_PUBLICABLE,
       Authorization: `Bearer ${s.session?.access_token ?? ""}`
     },
+    body: JSON.stringify({ operacion, command_id, datos })
+  });
+  let cuerpo = {};
+  try {
+    cuerpo = await r.json();
+  } catch {
+  }
+  if (!r.ok || !cuerpo.ok) {
+    const det = cuerpo.detalle ? ` (${cuerpo.detalle})` : "";
+    const err = new Error(`${cuerpo.mensaje ?? "No se pudo completar la operacion."}${det}`);
+    err.status = r.status;
+    err.codigo = cuerpo.codigo;
+    throw err;
+  }
+  return cuerpo.resultado;
+}
+async function usuarios(operacion, command_id, datos) {
+  const { data: s } = await sb.auth.getSession();
+  const r = await fetch(`${SUPABASE_URL}/functions/v1/usuarios`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: SUPABASE_CLAVE_PUBLICABLE, Authorization: `Bearer ${s.session?.access_token ?? ""}` },
     body: JSON.stringify({ operacion, command_id, datos })
   });
   let cuerpo = {};
@@ -755,13 +777,14 @@ const fechaHora = (ts) => ts ? new Intl.DateTimeFormat("es-PY", {
   minute: "2-digit"
 }).format(new Date(ts)) : "-";
 function quienHizo(h) {
-  if (h.es_vos) return h.correo ? `Vos (${h.correo})` : "Vos";
-  if (h.correo) return h.correo;
+  if (h.es_vos) return h.correo ? `Vos (${nombreDe(h.correo)})` : "Vos";
+  if (h.correo) return nombreDe(h.correo);
   return h.rol ? `Otro usuario (${h.rol})` : "Sin dato de usuario";
 }
 async function cargarHistorial(pr) {
   const lugar = $("#historial");
   let filas;
+  await cargarNombres();
   try {
     filas = await leer(sb.rpc("historial_prestamo", { p_prestamo_id: pr }));
   } catch {
@@ -1403,7 +1426,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.53";
+export const VERSION_APP = "0.54";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -3647,6 +3670,7 @@ const opcionesCuentas = (lista, conSaldo = true) => lista.filter((c) => c.activa
 async function vistaCaja() {
   const [lista, per] = await Promise.all([cajas(), leer(sb.rpc("permisos_cuentas"))]);
   const du = per?.dueno ? await leer(sb.rpc("dueno_negocio")).catch(() => null) : null;
+  if (du?.dueno_correo) await cargarNombres();
   const soloPresta = du !== null && du?.es_dueno === false;
   const hoy = per?.hoy ?? hoyLocal();
   const sinTipo = lista.filter((c) => !c.tipo);
@@ -3678,7 +3702,7 @@ async function vistaCaja() {
       <p class="pista">La forma sale de las dos cuentas: de la caja al banco es un depósito; del banco a la caja, efectivo; con una billetera y la caja, giro; entre bancos y billeteras, transferencia.</p>
       <p class="botones"><button type="submit">Pasar la plata</button></p></form>` : ""}
     ${per?.dueno ? `<form id="f-dueno" class="formulario"><strong>Movimientos del dueño</strong>
-      ${soloPresta ? `<p class="pista">${du.hay_dueno ? `El dueño del negocio es ${esc(du.dueno_correo ?? "otro Administrador")}.` : "Este negocio no tiene un dueño activo."}
+      ${soloPresta ? `<p class="pista">${du.hay_dueno ? `El dueño del negocio es ${esc(nombreDe(du.dueno_correo) ?? "otro Administrador")}.` : "Este negocio no tiene un dueño activo."}
         Solo el dueño saca plata para sí o recibe la devolución de lo que prestó. Vos podés registrar cuando el dueño le presta al negocio.</p>` : ""}
       <label>Qué pasa <select name="sentido">${Object.entries(SENTIDO_DUENO).filter(([k]) => !soloPresta || k === "dueño_presta").map(([k, t]) => `<option value="${esc(k)}">${esc(t)}</option>`).join("")}</select></label>
       <label>Forma de pago ${selectForma()}</label>
@@ -3899,6 +3923,7 @@ const QUE_HACE_ROL = [
   ["supervisor", "Control y reportes: aprueba y entrega préstamos, gastos y mora. No cambia la configuración ni crea usuarios."],
   ["operador_creditos", "Clientes y solicitudes de préstamo. Sin caja ni gastos."],
   ["cajero", "Cobra cuotas y ve lo que se debe. No crea préstamos."],
+  ["cobrador", "Igual que el Cajero: cobra cuotas y ve lo que se debe."],
   ["solo_lectura", "Mira sin cambiar nada."]
 ];
 const ESTADO_RETIRO = {
@@ -3907,7 +3932,18 @@ const ESTADO_RETIRO = {
   vencido: ["Venció: no salió", "e-vencido"],
   ejecutado: ["Salió sin segundo control", "e-aprobado"]
 };
-const quien = (correo, mio) => mio ? "Vos" : correo ? correo : "Otro usuario";
+let NOMBRES = /* @__PURE__ */ new Map(), NOMBRES_EN = 0;
+async function cargarNombres(forzar = false) {
+  if (!forzar && Date.now() - NOMBRES_EN < 6e4) return;
+  try {
+    const l = await leer(sb.rpc("usuario_nombres"));
+    NOMBRES = new Map(l.map((x) => [String(x.correo).toLowerCase(), x.nombre_usuario]));
+    NOMBRES_EN = Date.now();
+  } catch {
+  }
+}
+const nombreDe = (correo) => correo ? NOMBRES.get(String(correo).toLowerCase()) ?? correo : correo;
+const quien = (correo, mio) => mio ? "Vos" : correo ? nombreDe(correo) : "Otro usuario";
 function textoQueda(seg) {
   const s = Number(seg);
   if (!(s > 0)) return "vence ya";
@@ -4162,6 +4198,7 @@ async function cargarComprobantesPrestamo(pr) {
   lugar.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaComprobante(tr.dataset.cmd, () => vistaPrestamo(pr)).catch((err) => aviso(err.message, "error"))));
 }
 async function vistaRetiros() {
+  await cargarNombres();
   const [l, per, lista, uid] = await Promise.all([leer(sb.rpc("retiros_capital_lista")), leer(sb.rpc("permisos_usuarios")), cajas(), usuarioSesion()]);
   const conf = leerConfirmaciones();
   const avisos = [];
@@ -4262,31 +4299,252 @@ async function vistaRetiros() {
     }
   }));
 }
-async function vistaUsuarios() {
+const ROLES_ASIGNABLES = ["supervisor", "operador_creditos", "cajero", "cobrador", "solo_lectura", "administrador"];
+const CMD_USUARIOS = {};
+const cmdUsuarios = (k) => CMD_USUARIOS[k] ??= crypto.randomUUID();
+const textoAvisos = (a) => !a ? "" : a.sin_servicio ? " El aviso por correo quedó guardado: sale cuando se conecte el servicio de correo." : a.enviados ? " Le mandamos el aviso por correo." : a.pendientes ? " El aviso por correo no salió todavía; se reintenta solo." : "";
+async function mandarUsuarios(clave, op, datos) {
+  try {
+    const r = await usuarios(op, cmdUsuarios(clave), datos);
+    delete CMD_USUARIOS[clave];
+    return r;
+  } catch (err) {
+    if (rechazoDeNegocio(err) || err.status === 409 || err.status === 403) delete CMD_USUARIOS[clave];
+    throw err;
+  }
+}
+async function vistaUsuarios(mensaje = "") {
   const [u, per] = await Promise.all([leer(sb.rpc("usuarios_negocio")), leer(sb.rpc("permisos_usuarios")).catch(() => null)]);
+  await cargarNombres(true);
   const esAdm = per?.rol === "administrador";
   const activos = u.filter((x) => x.activo && !x.es_sistema);
   const nAdm = activos.filter((x) => x.rol === "administrador").length;
   const enLinea = activos.filter((x) => x.en_linea).length;
   const enApp = (x) => {
     if (x.es_sistema) return '<span class="pista">Automático</span>';
+    if (x.invitado_sin_ingresar) return '<span class="pista">Invitado: todavía no entró</span>';
     if (x.en_linea) return `<span class="t-verde">● Usó la app hace menos de ${MINUTOS_EN_LINEA} min</span>`;
     const hace = x.visto_en ? `${esc(textoMinutos(x.minutos_desde_visto))}<br><span class="pista">${esc(fechaHora(x.visto_en))}</span>` : "";
     const ingreso = x.ultimo_ingreso ? `<br><span class="pista">Último ingreso: ${esc(fechaHora(x.ultimo_ingreso))}</span>` : "";
     return hace || ingreso ? `${hace}${ingreso}` : `<span class="pista">${esAdm ? "Nunca" : "No en este momento"}</span>`;
   };
+  const nombre = (x) => x.es_sistema ? "Sistema" : x.nombre_usuario ? `<strong>${esc(x.nombre_usuario)}</strong>` : `<span class="pista">Sin nombre</span>${esAdm ? `<br><button type="button" class="secundario" data-nombre="${esc(x.usuario_id)}">Poner nombre</button>` : ""}`;
+  const cambio = (x) => {
+    const c = x.ultimo_cambio;
+    if (!esAdm || !c) return "";
+    const t = c.tipo === "baja" ? "Dado de baja" : c.tipo === "rol" ? `Rol cambiado de ${NOMBRE_ROL[c.rol_anterior] ?? c.rol_anterior}` : "Alta";
+    return `<br><span class="pista">${esc(t)} el ${esc(fechaHora(c.cuando))}${c.por ? `, por ${esc(c.por)}` : ""}${x.avisos_pendientes ? ". Aviso por correo pendiente" : ""}</span>`;
+  };
+  const acciones = (x) => esAdm && x.activo && !x.es_sistema && !x.es_vos ? `<button type="button" class="secundario" data-rol="${esc(x.usuario_id)}">Cambiar rol</button>
+       <button type="button" class="secundario" data-baja="${esc(x.usuario_id)}">Dar de baja</button>
+       <button type="button" class="secundario" data-enlace="${esc(x.usuario_id)}">Mandar enlace de contraseña</button>` : "";
   contenido.innerHTML = `<h2>Usuarios y roles</h2>
+    ${mensaje ? `<p class="alerta a-verde">${esc(mensaje)}</p>` : ""}
     <p class="pista">${activos.length} ${activos.length === 1 ? "usuario activo" : "usuarios activos"}; ${enLinea} ${enLinea === 1 ? "usó" : "usaron"} la app en los últimos ${MINUTOS_EN_LINEA} minutos.
       Esto es orientativo: muestra cuándo la app avisó que estaba abierta, no prueba asistencia ni que la sesión siga abierta.</p>
-    <table id="u-lista"><thead><tr><th>Usuario</th><th>Rol</th><th>Estado</th><th>En la app</th></tr></thead><tbody>
-    ${u.map((x) => `<tr${x.activo ? "" : ' class="t-gris"'}><td>${esc(x.es_sistema ? "Sistema" : x.correo ?? "Sin correo de ingreso")}${x.es_vos ? " (vos)" : ""}</td>
-      <td>${esc(NOMBRE_ROL[x.rol] ?? x.rol ?? "-")}</td><td>${x.activo ? '<span class="estado e-activo">Activo</span>' : '<span class="estado">Inactivo</span>'}</td>
-      <td>${enApp(x)}</td></tr>`).join("")}
+    ${esAdm ? '<p class="botones"><button type="button" id="u-agregar">Agregar usuario</button></p><div id="u-form"></div>' : ""}
+    <table id="u-lista"><thead><tr><th>Nombre</th><th>Rol</th><th>Correo</th><th>Estado</th><th>En la app</th>${esAdm ? "<th></th>" : ""}</tr></thead><tbody>
+    ${u.map((x) => `<tr${x.activo ? "" : ' class="t-gris"'}><td>${nombre(x)}${x.es_vos ? " (vos)" : ""}</td>
+      <td>${esc(NOMBRE_ROL[x.rol] ?? x.rol ?? "-")}</td><td>${x.es_sistema ? "" : esc(x.correo ?? "Sin correo de ingreso")}</td>
+      <td>${x.activo ? '<span class="estado e-activo">Activo</span>' : '<span class="estado">Dado de baja</span>'}${cambio(x)}</td>
+      <td>${enApp(x)}</td>${esAdm ? `<td>${acciones(x)}</td>` : ""}</tr>`).join("")}
     </tbody></table>
     <p class="${nAdm === 0 ? "alerta a-rojo" : "pista"}">${nAdm === 0 ? "No hay Administradores activos: revisá esta situación." : nAdm >= 2 ? `Hay ${nAdm} Administradores activos: un retiro de capital espera la confirmación de otro Administrador.` : "Hay un solo Administrador activo: un retiro de capital sale sin segundo control y queda marcado así."}</p>
     <h3>Qué hace cada rol</h3>
     <table><tbody>${QUE_HACE_ROL.map(([r, t]) => `<tr><td><strong>${esc(NOMBRE_ROL[r])}</strong></td><td>${esc(t)}</td></tr>`).join("")}</tbody></table>
-    <p class="pista">Los usuarios y sus roles los da de alta el Administrador. Esta pantalla solo los muestra.</p>`;
+    <p class="pista">${esAdm ? "Solo el Administrador da de alta, da de baja o cambia el rol. Nadie se da de baja ni se cambia el rol a sí mismo: lo hace otro Administrador. La baja no borra el historial." : "Los usuarios y sus roles los maneja el Administrador."}</p>`;
+  if (!esAdm) return;
+  const recargar = (m = "") => vistaUsuarios(m).catch((err) => aviso(err.message, "error"));
+  const fila = (id) => u.find((x) => x.usuario_id === id);
+  const opcionesRol = (sin) => ROLES_ASIGNABLES.filter((r) => r !== sin).map((r) => `<option value="${esc(r)}">${esc(NOMBRE_ROL[r])}</option>`).join("");
+  const form = $("#u-form");
+  $("#u-agregar").addEventListener("click", () => {
+    form.innerHTML = `<form id="f-u-alta" class="formulario"><strong>Agregar usuario</strong>
+      <label>Nombre de usuario <input name="nombre_usuario" maxlength="30" required autocomplete="off"></label>
+      <label>Correo <input name="correo" type="email" maxlength="254" required autocomplete="off"></label>
+      <label>Rol <select name="rol">${opcionesRol(null)}</select></label>
+      <label data-motivo hidden>Por qué le das el rol de Administrador <input name="motivo" maxlength="300" autocomplete="off"></label>
+      <p class="pista">Le llega una invitación al correo y la persona elige su propia contraseña. Nadie más la ve. Después activa el segundo factor como todos.</p>
+      <p class="botones"><button type="submit">Revisar y mandar la invitación</button> <button type="button" class="secundario" data-cancelar>Cancelar</button></p></form>`;
+    const f = $("#f-u-alta");
+    const rolSel = f.elements.rol;
+    rolSel.addEventListener("change", () => {
+      f.querySelector("[data-motivo]").hidden = rolSel.value !== "administrador";
+    });
+    f.querySelector("[data-cancelar]").addEventListener("click", () => {
+      form.innerHTML = "";
+      delete CMD_USUARIOS.alta;
+    });
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(f));
+      const datos = { nombre_usuario: d.nombre_usuario.trim(), correo: d.correo.trim(), rol: d.rol };
+      if (d.rol === "administrador") {
+        if ((d.motivo ?? "").trim().length < 10) return aviso("Escribí por qué le das el rol de Administrador (10 letras como mínimo).", "error");
+        datos.motivo = d.motivo.trim();
+      }
+      const si = await revisarAntes({
+        titulo: "Revisá antes de invitar",
+        confirmar: "Mandar la invitación",
+        filas: [
+          ["Nombre de usuario", datos.nombre_usuario],
+          ["Correo", datos.correo],
+          ["Rol", NOMBRE_ROL[datos.rol]],
+          ...datos.motivo ? [["Motivo", datos.motivo]] : []
+        ],
+        alertas: [
+          ["La invitación sale al correo apenas confirmes. Revisá que el correo esté bien escrito.", "ambar"],
+          ...datos.rol === "administrador" ? [["Con dos Administradores, cada retiro de capital espera la confirmación del otro, y el otro Administrador puede dar de baja o cambiar el rol de cualquiera.", "ambar"]] : []
+        ]
+      });
+      if (!si) return;
+      const b = f.querySelector('button[type="submit"]');
+      b.disabled = true;
+      aviso("");
+      try {
+        const r = await mandarUsuarios("alta", "usuario_alta", datos);
+        const inv = r.invitacion === "no_reenviada" ? " Ese correo ya tenía una invitación sin usar; si no le llegó, que revise el correo no deseado." : r.invitacion === "ya_registrada" ? "" : " Le llegó la invitación al correo.";
+        await recargar(`Listo: ${r.nombre_usuario ?? datos.nombre_usuario} quedó dado de alta como ${NOMBRE_ROL[datos.rol]}.${inv}`);
+      } catch (err) {
+        aviso(err.message, "error");
+      } finally {
+        b.disabled = false;
+      }
+    });
+    f.elements.nombre_usuario.focus();
+  });
+  contenido.querySelectorAll("button[data-rol]").forEach((boton) => boton.addEventListener("click", () => {
+    const x = fila(boton.dataset.rol);
+    const quienEs = x.nombre_usuario ?? x.correo ?? "este usuario";
+    form.innerHTML = `<form id="f-u-rol" class="formulario"><strong>Cambiar el rol de ${esc(quienEs)}</strong>
+      <p class="pista">Ahora es ${esc(NOMBRE_ROL[x.rol] ?? x.rol)}.</p>
+      <label>Rol nuevo <select name="rol">${opcionesRol(x.rol)}</select></label>
+      <label>Motivo <input name="motivo" maxlength="300" required autocomplete="off"></label>
+      <p class="botones"><button type="submit">Revisar el cambio</button> <button type="button" class="secundario" data-cancelar>Cancelar</button></p></form>`;
+    const f = $("#f-u-rol");
+    const clave = `rol|${x.usuario_id}`;
+    f.querySelector("[data-cancelar]").addEventListener("click", () => {
+      form.innerHTML = "";
+      delete CMD_USUARIOS[clave];
+    });
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(f));
+      if ((d.motivo ?? "").trim().length < 10) return aviso("Escribí el motivo del cambio de rol (10 letras como mínimo).", "error");
+      const alertas = [["El rol nuevo vale desde su próximo movimiento en la app.", "ambar"], ["Le llega un aviso por correo con el rol anterior y el nuevo, sin el motivo.", "ambar"]];
+      if (x.rol === "administrador") alertas.push(["Deja de ser Administrador. Esto frena los retiros de capital por 24 horas.", "ambar"]);
+      if (d.rol === "administrador") alertas.push(["Con dos Administradores, cada retiro de capital espera la confirmación del otro.", "ambar"]);
+      const si = await revisarAntes({
+        titulo: "Revisá el cambio de rol",
+        confirmar: "Cambiar el rol",
+        filas: [["Usuario", quienEs], ["Rol actual", NOMBRE_ROL[x.rol] ?? x.rol], ["Rol nuevo", NOMBRE_ROL[d.rol]], ["Motivo", d.motivo.trim()]],
+        alertas
+      });
+      if (!si) return;
+      const b = f.querySelector('button[type="submit"]');
+      b.disabled = true;
+      aviso("");
+      try {
+        const r = await mandarUsuarios(clave, "usuario_rol", { usuario_id: x.usuario_id, rol: d.rol, motivo: d.motivo.trim() });
+        await recargar(`Listo: ${quienEs} ahora es ${NOMBRE_ROL[d.rol]}.${textoAvisos(r.avisos)}`);
+      } catch (err) {
+        aviso(err.message, "error");
+      } finally {
+        b.disabled = false;
+      }
+    });
+  }));
+  contenido.querySelectorAll("button[data-baja]").forEach((boton) => boton.addEventListener("click", () => {
+    const x = fila(boton.dataset.baja);
+    const quienEs = x.nombre_usuario ?? x.correo ?? "este usuario";
+    form.innerHTML = `<form id="f-u-baja" class="formulario"><strong>Dar de baja a ${esc(quienEs)}</strong>
+      <label>Motivo <input name="motivo" maxlength="300" required autocomplete="off"></label>
+      <p class="pista">Pierde el acceso desde su próximo movimiento y su cuenta de ingreso queda bloqueada. Lo que hizo queda en el historial con su nombre.</p>
+      <p class="botones"><button type="submit">Revisar la baja</button> <button type="button" class="secundario" data-cancelar>Cancelar</button></p></form>`;
+    const f = $("#f-u-baja");
+    const clave = `baja|${x.usuario_id}`;
+    f.querySelector("[data-cancelar]").addEventListener("click", () => {
+      form.innerHTML = "";
+      delete CMD_USUARIOS[clave];
+    });
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(f));
+      if ((d.motivo ?? "").trim().length < 10) return aviso("Escribí el motivo de la baja (10 letras como mínimo).", "error");
+      const alertas = [
+        ["La baja no se deshace desde la app: para que vuelva, hay que darlo de alta de nuevo con otro correo.", "rojo"],
+        ["Le llega un aviso por correo, sin el motivo.", "ambar"]
+      ];
+      if (x.rol === "administrador") alertas.push(["Es Administrador: su baja frena los retiros de capital por 24 horas.", "ambar"]);
+      const si = await revisarAntes({
+        titulo: "Revisá la baja",
+        confirmar: "Dar de baja",
+        filas: [["Usuario", quienEs], ["Rol", NOMBRE_ROL[x.rol] ?? x.rol], ["Motivo", d.motivo.trim()]],
+        alertas
+      });
+      if (!si) return;
+      const b = f.querySelector('button[type="submit"]');
+      b.disabled = true;
+      aviso("");
+      try {
+        const r = await mandarUsuarios(clave, "usuario_baja", { usuario_id: x.usuario_id, motivo: d.motivo.trim() });
+        const bloqueo = r.cuenta_bloqueada === false ? " La cuenta de ingreso no se pudo bloquear todavía; se reintenta sola, y mientras tanto la app ya no le muestra nada." : "";
+        await recargar(`Listo: ${quienEs} quedó dado de baja.${bloqueo}${textoAvisos(r.avisos)}`);
+      } catch (err) {
+        aviso(err.message, "error");
+      } finally {
+        b.disabled = false;
+      }
+    });
+  }));
+  contenido.querySelectorAll("button[data-enlace]").forEach((boton) => boton.addEventListener("click", async () => {
+    const x = fila(boton.dataset.enlace);
+    const quienEs = x.nombre_usuario ?? x.correo ?? "este usuario";
+    const si = await revisarAntes({
+      titulo: "Mandar enlace de contraseña",
+      confirmar: "Mandar el enlace",
+      filas: [["Usuario", quienEs], ["Correo", x.correo ?? "-"]],
+      alertas: [["Le llega un correo para elegir una contraseña nueva. Sirve si no terminó la invitación o si se olvidó la contraseña. El segundo factor sigue igual.", "ambar"]]
+    });
+    if (!si) return;
+    boton.disabled = true;
+    aviso("");
+    try {
+      await usuarios("usuario_enlace_clave", crypto.randomUUID(), { usuario_id: x.usuario_id });
+      aviso(`Listo: le mandamos a ${quienEs} el enlace para elegir su contraseña.`, "ok");
+    } catch (err) {
+      aviso(err.message, "error");
+    } finally {
+      boton.disabled = false;
+    }
+  }));
+  contenido.querySelectorAll("button[data-nombre]").forEach((boton) => boton.addEventListener("click", () => {
+    const x = fila(boton.dataset.nombre);
+    form.innerHTML = `<form id="f-u-nombre" class="formulario"><strong>Nombre de usuario para ${esc(x.correo ?? "este usuario")}</strong>
+      <label>Nombre de usuario <input name="nombre_usuario" maxlength="30" required autocomplete="off"></label>
+      <p class="pista">Se pone una sola vez y se ve en lugar del correo.</p>
+      <p class="botones"><button type="submit">Guardar</button> <button type="button" class="secundario" data-cancelar>Cancelar</button></p></form>`;
+    const f = $("#f-u-nombre");
+    const clave = `nombre|${x.usuario_id}`;
+    f.querySelector("[data-cancelar]").addEventListener("click", () => {
+      form.innerHTML = "";
+      delete CMD_USUARIOS[clave];
+    });
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const b = f.querySelector('button[type="submit"]');
+      b.disabled = true;
+      aviso("");
+      try {
+        const r = await mandarUsuarios(clave, "usuario_nombre", { usuario_id: x.usuario_id, nombre_usuario: f.elements.nombre_usuario.value.trim() });
+        await recargar(`Listo: ahora se ve como ${r.nombre_usuario}.`);
+      } catch (err) {
+        aviso(err.message, "error");
+      } finally {
+        b.disabled = false;
+      }
+    });
+  }));
 }
 let PRESENCIA = null, PRESENCIA_EN_CAMINO = false;
 function marcarPresencia() {
@@ -4460,6 +4718,35 @@ function mostrarCopia(res, orden) {
     }
     localStorage.setItem("copia_orden_siguiente", String(ultimo + 1));
     aviso(`Copiado. La próxima vez este teléfono va a sugerir el número de orden ${ultimo + 1}; mirá igual tu libro antes de pegar.`, "ok");
+  });
+}
+function vistaElegirClave() {
+  $("#menu").hidden = true;
+  $("#salir").hidden = true;
+  $("#abrir-menu").hidden = true;
+  cerrarCajon(false);
+  history.replaceState(null, "", location.pathname + location.search);
+  contenido.innerHTML = `<h2>Bienvenido</h2>
+    <p>Elegí tu contraseña para FinPrest: solo vos la sabés.</p>
+    <form id="f-clave">
+      <label>Contraseña <input name="clave" type="password" autocomplete="new-password" minlength="10" required></label>
+      <label>Repetila <input name="clave2" type="password" autocomplete="new-password" minlength="10" required></label>
+      <p class="pista">10 caracteres como mínimo. Después vas a activar el segundo factor con una aplicación de autenticación.</p>
+      <div><button type="submit">Guardar la contraseña</button></div></form>`;
+  $("#f-clave").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const clave = String(fd.get("clave") ?? "");
+    if (clave.length < 10) return aviso("La contraseña tiene que tener 10 caracteres como mínimo.", "error");
+    if (clave !== fd.get("clave2")) return aviso("Las dos contraseñas no son iguales.", "error");
+    const b = e.target.querySelector("button");
+    b.disabled = true;
+    const { error } = await sb.auth.updateUser({ password: clave });
+    b.disabled = false;
+    if (error) return aviso(`No se pudo guardar la contraseña: ${error.message}`, "error");
+    aviso("");
+    INGRESO_RECIENTE = true;
+    segundoFactor();
   });
 }
 function vistaIngreso() {
@@ -4749,6 +5036,7 @@ const CMD_CONFIRMAR_AJUSTE = {
   }
 };
 async function vistaArqueo(resultado = null) {
+  await cargarNombres();
   const p = await leer(sb.rpc("permisos_arqueo"));
   if (!p.contar) {
     contenido.innerHTML = `<h2>Arqueo de caja</h2><p class="pista" id="a-solo">El arqueo lo hacen el Supervisor y el Administrador.</p>`;
@@ -4759,7 +5047,7 @@ async function vistaArqueo(resultado = null) {
   const resueltos = ajustes.filter((a) => a.estado !== "por_confirmar").slice(0, 10);
   const fila = (a) => `<div class="ajuste" data-sol="${esc(a.solicitud_id)}">
       <p><strong>${esc(a.cuenta)}: ${a.sentido === "faltante" ? "faltan" : "sobran"} ${fmt(a.monto)}</strong></p>
-      <p class="pista">Contado a las ${esc(hora(a.hora_conteo))} · pedido por ${esc(a.es_mio ? "vos" : a.pedido_por_correo ?? "-")} · ${esc(venceEn(a.segundos_restantes))}</p>
+      <p class="pista">Contado a las ${esc(hora(a.hora_conteo))} · pedido por ${esc(a.es_mio ? "vos" : nombreDe(a.pedido_por_correo) ?? "-")} · ${esc(venceEn(a.segundos_restantes))}</p>
       <p>${esc(a.descripcion ?? "")}</p>
       ${a.puede_confirmar ? `<p class="botones"><button type="button" data-confirmar="${esc(a.solicitud_id)}">Confirmar el ajuste</button></p>` : a.motivo ? `<p class="pista">${esc(a.motivo)}</p>` : ""}</div>`;
   const lineaArqueo = (q, l) => {
@@ -4780,13 +5068,13 @@ async function vistaArqueo(resultado = null) {
     <div id="a-pedir"></div>
     <h3>Arqueos de los últimos 30 días</h3>
     ${arqs.length ? arqs.map((q) => `<section class="arqueo" data-arq="${esc(q.arqueo_id)}">
-      <p class="pista">${esc(fechaCorta(q.fecha))} a las ${esc(hora(q.hora_conteo))} · contó ${esc(q.es_mio ? "vos" : q.registrado_por_correo ?? "-")}${Number(q.numero_del_dia) > 1 ? ` · ${esc(q.numero_del_dia)}.º arqueo del día` : ""}</p>
+      <p class="pista">${esc(fechaCorta(q.fecha))} a las ${esc(hora(q.hora_conteo))} · contó ${esc(q.es_mio ? "vos" : nombreDe(q.registrado_por_correo) ?? "-")}${Number(q.numero_del_dia) > 1 ? ` · ${esc(q.numero_del_dia)}.º arqueo del día` : ""}</p>
       <table><thead><tr><th>Cuenta</th><th class="n">Contado</th><th class="n">Sistema</th><th class="n">Diferencia</th><th></th></tr></thead>
       <tbody>${(q.lineas ?? []).map((l) => lineaArqueo(q, l)).join("")}</tbody></table></section>`).join("") : `<p class="pista" id="a-sin-arqueos">Todavía no hay arqueos.</p>`}
     ${resueltos.length ? `<h3>Ajustes pedidos</h3><table id="a-resueltos"><thead><tr><th>Cuenta</th><th class="n">Monto</th><th>Estado</th></tr></thead><tbody>
       ${resueltos.map((a) => `<tr><td>${esc(a.cuenta)}<br><span class="pista">${esc(a.descripcion ?? "")}</span></td>
         <td class="n">${a.sentido === "faltante" ? "-" : "+"}${fmt(a.monto)}</td>
-        <td>${esc(ESTADO_AJUSTE[a.estado] ?? a.estado)}${a.estado === "confirmado" && a.resuelto_por_correo ? `<br><span class="pista">por ${esc(a.resuelto_por_correo)}</span>` : ""}
+        <td>${esc(ESTADO_AJUSTE[a.estado] ?? a.estado)}${a.estado === "confirmado" && a.resuelto_por_correo ? `<br><span class="pista">por ${esc(nombreDe(a.resuelto_por_correo))}</span>` : ""}
           ${a.estado !== "confirmado" && a.motivo ? `<br><span class="pista">${esc(a.motivo)}</span>` : ""}</td></tr>`).join("")}</tbody></table>` : ""}
     <p class="pista">Un arqueo no se borra. Una diferencia se ajusta en dos pasos: el Supervisor o el Administrador la pide con la explicación, y otro Administrador la confirma${Number(p.administradores_activos) < 2 ? " (hoy hay un solo Administrador activo, así que todavía no se puede confirmar ninguna)" : ""}. Desde que empezás a contar hasta que se confirma, no muevas plata en esa cuenta: un movimiento en el medio deja la diferencia sin poder ajustarse y hay que contar de nuevo.</p>`;
   $("#a-empezar").addEventListener("click", () => {
@@ -4888,7 +5176,7 @@ async function confirmarAjusteArqueo(a, boton) {
     filas: [
       ["Cuenta", a.cuenta],
       [faltante ? "Faltante" : "Sobrante", fmt(a.monto), faltante ? "rojo" : "ambar"],
-      ["Pedido por", a.pedido_por_correo ?? "-"],
+      ["Pedido por", nombreDe(a.pedido_por_correo) ?? "-"],
       ["Qué pasó", a.descripcion ?? ""],
       ["Contado", `a las ${hora(a.hora_conteo)}`]
     ],
@@ -4906,7 +5194,7 @@ async function confirmarAjusteArqueo(a, boton) {
       if (!hecho) throw err;
       CMD_CONFIRMAR_AJUSTE.borrar(a.solicitud_id);
       aviso("");
-      await vistaArqueo(`<div class="alerta a-verde" id="a-confirmado"><strong>Este ajuste ya está confirmado.</strong> ${esc(hecho.cuenta)}: ${hecho.sentido === "faltante" ? "bajó" : "subió"} ${fmt(hecho.monto)} en el libro${hecho.resuelto_por_correo ? `, confirmado por ${esc(hecho.resuelto_por_correo)}` : ""}${hecho.resuelto_en ? ` el ${esc(fechaCorta(hecho.resuelto_en))} a las ${esc(hora(hecho.resuelto_en))}` : ""}.</div>`);
+      await vistaArqueo(`<div class="alerta a-verde" id="a-confirmado"><strong>Este ajuste ya está confirmado.</strong> ${esc(hecho.cuenta)}: ${hecho.sentido === "faltante" ? "bajó" : "subió"} ${fmt(hecho.monto)} en el libro${hecho.resuelto_por_correo ? `, confirmado por ${esc(nombreDe(hecho.resuelto_por_correo))}` : ""}${hecho.resuelto_en ? ` el ${esc(fechaCorta(hecho.resuelto_en))} a las ${esc(hora(hecho.resuelto_en))}` : ""}.</div>`);
       return;
     }
     CMD_CONFIRMAR_AJUSTE.borrar(a.solicitud_id);
@@ -5038,8 +5326,10 @@ $("#salir").addEventListener("click", async () => {
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {
 });
 const { data: inicio } = await sb.auth.getSession();
-if (inicio.session) segundoFactor();
-else {
+if (inicio.session) {
+  if (VIENE_DE_INVITACION) vistaElegirClave();
+  else segundoFactor();
+} else {
   borrarPin();
   vistaIngreso();
 }
