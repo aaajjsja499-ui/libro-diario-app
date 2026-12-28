@@ -43,39 +43,43 @@ export function lineasRecibo(d) {
   return filas;
 }
 export function pdfRecibo(JsPDF, d) {
-  const filas = lineasRecibo(d);
-  const W = 80, M = 5, ANCHO = W - 2 * M;
-  const medir = new JsPDF({ unit: "mm", format: [W, 400] });
-  let alto = M + 4;
-  const paso = (f, doc2) => {
-    const [tipo] = f;
-    if (tipo === "titulo") {
-      doc2.setFont("helvetica", "bold");
-      doc2.setFontSize(12);
-      return 6 * doc2.splitTextToSize(f[1], ANCHO).length;
-    }
-    if (tipo === "subtitulo") return 6;
-    if (tipo === "anulado") return 8;
-    if (tipo === "raya") return 4;
-    if (tipo === "grande") return 9;
-    if (tipo === "destacado") return 6;
-    if (tipo === "nota" || tipo === "pie") {
-      doc2.setFont("helvetica", "normal");
-      doc2.setFontSize(8);
-      return 4 * doc2.splitTextToSize(f[1], ANCHO).length + 1;
-    }
-    doc2.setFont("helvetica", "normal");
-    doc2.setFontSize(9);
-    return 4.6 * Math.max(1, doc2.splitTextToSize(String(f[2] ?? ""), ANCHO * 0.55).length);
-  };
-  for (const f of filas) alto += paso(f, medir);
-  alto += M;
-  const doc = new JsPDF({ unit: "mm", format: [W, Math.max(alto, 90)] });
-  doc.setProperties({ title: `Recibo ${d.numero ?? ""}`, creator: "FinPrest" });
+  return pdfTicket80(JsPDF, lineasRecibo(d), `Recibo ${d.numero ?? ""}`);
+}
+const T80 = { W: 80, M: 5 };
+function pasoT80(f, doc) {
+  const ANCHO = T80.W - 2 * T80.M;
+  const [tipo] = f;
+  if (tipo === "titulo") {
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(12);
+    return 6 * doc.splitTextToSize(f[1], ANCHO).length;
+  }
+  if (tipo === "subtitulo") return 6;
+  if (tipo === "anulado") return 8;
+  if (tipo === "raya") return 4;
+  if (tipo === "grande") return 9;
+  if (tipo === "destacado") return 6;
+  if (tipo === "cuota") return f[3] ? 8 : 4.6;
+  if (tipo === "nota" || tipo === "pie") {
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    return 4 * doc.splitTextToSize(f[1], ANCHO).length + 1;
+  }
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9);
+  return 4.6 * Math.max(1, doc.splitTextToSize(String(f[2] ?? ""), ANCHO * 0.55).length);
+}
+function altoT80(medir, filas) {
+  let alto = T80.M + 4;
+  for (const f of filas) alto += pasoT80(f, medir);
+  return Math.max(alto + T80.M, 90);
+}
+function dibujarT80(doc, filas) {
+  const { W, M } = T80, ANCHO = W - 2 * M;
   let y = M + 4;
   for (const f of filas) {
     const [tipo, a, b] = f;
-    const h = paso(f, doc);
+    const h = pasoT80(f, doc);
     if (tipo === "titulo") {
       doc.setFont("helvetica", "bold");
       doc.setFontSize(12);
@@ -102,6 +106,17 @@ export function pdfRecibo(JsPDF, d) {
       doc.setFont("helvetica", "bold");
       doc.setFontSize(14);
       doc.text(b, W - M, y + 2, { align: "right" });
+    } else if (tipo === "cuota") {
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9);
+      doc.text(String(a), M, y);
+      doc.setFont("helvetica", "bold");
+      doc.text(String(b), W - M, y, { align: "right" });
+      if (f[3]) {
+        doc.setFont("helvetica", "italic");
+        doc.setFontSize(8);
+        doc.text(String(f[3]), M + 2, y + 3.6);
+      }
     } else if (tipo === "destacado") {
       doc.setFont("helvetica", "bold");
       doc.setFontSize(10);
@@ -120,6 +135,134 @@ export function pdfRecibo(JsPDF, d) {
     y += h;
   }
   return doc;
+}
+function pdfTicket80(JsPDF, filas, tituloDoc) {
+  const alto = altoT80(new JsPDF({ unit: "mm", format: [T80.W, 400] }), filas);
+  const doc = new JsPDF({ unit: "mm", format: [T80.W, alto] });
+  doc.setProperties({ title: tituloDoc, creator: "FinPrest" });
+  return dibujarT80(doc, filas);
+}
+const PX_MM = 8;
+function lienzoT80(ctx) {
+  let estilo = "normal", tam = 9, color = "#000";
+  const fuente = () => {
+    ctx.font = `${estilo === "normal" ? "" : `${estilo} `}${(tam * 0.3528 * PX_MM).toFixed(2)}px Helvetica, Arial, sans-serif`;
+  };
+  const ancho = (t) => {
+    fuente();
+    return ctx.measureText(t).width / PX_MM;
+  };
+  const l = {
+    setFont: (_f, st) => {
+      estilo = st || "normal";
+    },
+    setFontSize: (n) => {
+      tam = n;
+    },
+    setTextColor: (r, g, b) => {
+      color = g === void 0 ? `rgb(${r},${r},${r})` : `rgb(${r},${g},${b})`;
+    },
+    setDrawColor: () => {
+    },
+    setLineDashPattern: (d) => {
+      ctx.setLineDash((d ?? []).map((x) => x * PX_MM));
+    },
+    line: (x1, y1, x2, y2) => {
+      ctx.strokeStyle = "#969696";
+      ctx.lineWidth = 0.2 * PX_MM;
+      ctx.beginPath();
+      ctx.moveTo(x1 * PX_MM, y1 * PX_MM);
+      ctx.lineTo(x2 * PX_MM, y2 * PX_MM);
+      ctx.stroke();
+    },
+    splitTextToSize: (t, w) => {
+      const lineas = [];
+      let actual = "";
+      for (const palabra of String(t).split(/\s+/).filter(Boolean)) {
+        const prueba = actual ? `${actual} ${palabra}` : palabra;
+        if (actual && ancho(prueba) > w) {
+          lineas.push(actual);
+          actual = palabra;
+        } else actual = prueba;
+      }
+      lineas.push(actual);
+      return lineas;
+    },
+    text: (t, x, y, o) => {
+      fuente();
+      ctx.fillStyle = color;
+      ctx.textAlign = o?.align ?? "left";
+      ctx.textBaseline = "alphabetic";
+      const lineas = Array.isArray(t) ? t : [t];
+      lineas.forEach((s, i) => ctx.fillText(String(s), x * PX_MM, (y + i * tam * 0.3528 * 1.15) * PX_MM));
+    }
+  };
+  return l;
+}
+export function imagenT80(crearCanvas, filas) {
+  const canvas = crearCanvas();
+  const ctx = canvas.getContext?.("2d");
+  if (!ctx) return Promise.reject(new Error("Este teléfono no pudo armar la imagen."));
+  const alto = altoT80(lienzoT80(ctx), filas);
+  canvas.width = T80.W * PX_MM;
+  canvas.height = Math.ceil(alto * PX_MM);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  dibujarT80(lienzoT80(ctx), filas);
+  return new Promise((ok, mal) => canvas.toBlob((b) => b ? ok(b) : mal(new Error("Este teléfono no pudo armar la imagen.")), "image/jpeg", 0.92));
+}
+const PLURAL_FREC = { mensual: "mensuales", quincenal: "quincenales", semanal: "semanales", diaria: "diarias" };
+export function textoPlan(d) {
+  const n = Number(d.cuotas);
+  if (n === 1) return "Un solo pago";
+  if (!n) return "-";
+  const f = PLURAL_FREC[d.frecuencia];
+  return f ? `${n} cuotas ${f}` : `${n} cuotas`;
+}
+export function lineasTicket(d) {
+  const filas = [];
+  const unSolo = Number(d.cuotas) === 1;
+  filas.push(["titulo", d.negocio || "FinPrest"]);
+  filas.push(["subtitulo", "Ticket de operaciones"]);
+  filas.push(["par", "Operación", d.referencia ?? "-"]);
+  if (d.emitido) filas.push(["par", "Emitido", `${fechaDoc(d.emitido)} ${String(d.emitido).slice(11, 16)}`]);
+  filas.push(["raya"]);
+  filas.push(["par", "Cliente", d.cliente?.nombre ?? "-"]);
+  filas.push(["raya"]);
+  filas.push(["grande", "Monto prestado", gs(d.monto)]);
+  if (d.entregado_el) filas.push(["par", "Entregado el", fechaDoc(d.entregado_el)]);
+  if (d.forma_entrega) filas.push(["par", "Forma de entrega", FORMAS[d.forma_entrega] ?? d.forma_entrega]);
+  filas.push(["par", "Forma de pago", textoPlan(d)]);
+  filas.push(["raya"]);
+  if (d.cerrado) {
+    filas.push(["destacado", "Préstamo pagado por completo."]);
+  } else if (d.frances_con_pagos) {
+    filas.push(["par", "Saldo de capital", gs(d.saldo_capital)]);
+    if (d.proxima) filas.push(["par", "Próxima cuota", `${fechaDoc(d.proxima.vence)}, ${gs(d.proxima.monto)}`]);
+    const resto = (d.fechas_restantes ?? []).filter((c) => !d.proxima || c.vence !== String(d.proxima.vence).slice(0, 10));
+    if (resto.length) {
+      filas.push(["nota", "Las cuotas siguientes se calculan según el día en que se pague. Vencen:"]);
+      for (const c of resto) filas.push(["par", `Cuota ${c.cuota}`, fechaDoc(c.vence)]);
+    }
+  } else {
+    const pend = d.pendientes ?? [];
+    filas.push(["destacado", unSolo ? "A PAGAR" : pend.length === 1 ? "CUOTA QUE FALTA" : "CUOTAS A PAGAR"]);
+    for (const c of pend) {
+      const marca = c.vencida ? c.parcial ? "vencida, falta esta parte" : "vencida" : c.parcial ? "falta esta parte" : "";
+      filas.push(["cuota", unSolo ? `Hasta el ${fechaDoc(c.vence)}` : `Cuota ${c.cuota}, ${fechaDoc(c.vence)}`, gs(c.monto), marca]);
+    }
+    if (Number(d.mora_pendiente) > 0) filas.push(["par", "Mora pendiente", gs(d.mora_pendiente)]);
+    if (pend.length > 1 || Number(d.mora_pendiente) > 0) filas.push(["grande", "Total a pagar", gs(d.total_pendiente)]);
+  }
+  filas.push(["raya"]);
+  filas.push(["pie", "No es una factura, solo detalles de su operación"]);
+  return filas;
+}
+export function pdfTicketPrestamo(JsPDF, d) {
+  return pdfTicket80(JsPDF, lineasTicket(d), `Ticket ${d.referencia ?? ""}`);
+}
+export function imagenTicketPrestamo(crearCanvas, d) {
+  return imagenT80(crearCanvas, lineasTicket(d));
 }
 export function textosContrato(d) {
   const c = d.cliente ?? {};

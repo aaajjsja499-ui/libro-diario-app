@@ -388,15 +388,17 @@ async function prepararDocumento(boton, armar) {
   boton.disabled = true;
   lugar.innerHTML = ' <span class="pista">Armando el PDF…</span>';
   try {
-    const { doc, archivo, titulo } = await armar(await cargarJsPDF());
+    const { doc, archivo, titulo, compartir } = await armar(await cargarJsPDF());
     const blob = doc.output("blob");
     const file = new File([blob], archivo, { type: "application/pdf" });
     const url = URL.createObjectURL(blob);
-    const puedeCompartir = typeof navigator.canShare === "function" && navigator.canShare({ files: [file] });
-    lugar.innerHTML = ` ${puedeCompartir ? '<button type="button" class="secundario" data-compartir>Compartir</button>' : ""}
-      <a class="boton secundario" href="${url}" download="${esc(archivo)}">Bajar</a>`;
+    const aCompartir = compartir ?? file;
+    const esImagen = aCompartir.type?.startsWith("image/");
+    const puedeCompartir = typeof navigator.canShare === "function" && navigator.canShare({ files: [aCompartir] });
+    lugar.innerHTML = ` ${puedeCompartir ? `<button type="button" class="secundario" data-compartir>${esImagen ? "Compartir imagen" : "Compartir"}</button>` : ""}
+      <a class="boton secundario" href="${url}" download="${esc(archivo)}">${esImagen ? "Bajar PDF" : "Bajar"}</a>`;
     lugar.querySelector("[data-compartir]")?.addEventListener("click", () => {
-      navigator.share({ files: [file], title: titulo }).catch((err) => {
+      navigator.share({ files: [aCompartir], title: titulo }).catch((err) => {
         if (err?.name !== "AbortError") aviso(`No se pudo compartir: ${err.message}`, "error");
       });
     });
@@ -419,6 +421,21 @@ function atarRecibos(raiz) {
     });
   }));
 }
+const TICKET_ESTADOS = ["vigente", "vencido", "en_negociacion", "cerrado", "cancelado_anticipado"];
+function atarTicket(boton, prestamo_id) {
+  boton?.addEventListener("click", (e) => prepararDocumento(e.currentTarget, async (J) => {
+    const [d, D] = await Promise.all([leer(sb.rpc("documento_ticket_prestamo", { p_prestamo_id: prestamo_id })), documentos()]);
+    const archivo = D.nombreArchivo(`ticket-${d.referencia}`, d.cliente?.nombre);
+    let compartir;
+    try {
+      const img = await D.imagenTicketPrestamo(() => document.createElement("canvas"), d);
+      compartir = new File([img], archivo.replace(/\.pdf$/, ".jpg"), { type: "image/jpeg" });
+    } catch {
+      compartir = void 0;
+    }
+    return { doc: D.pdfTicketPrestamo(J, d), archivo, titulo: `Ticket ${d.referencia}`, compartir };
+  }));
+}
 async function cargarDocumentos(p, conContrato) {
   const lugar = $("#documentos");
   if (!lugar) return;
@@ -428,7 +445,10 @@ async function cargarDocumentos(p, conContrato) {
   } catch {
   }
   if (!lugar.isConnected) return;
+  const conTicket = TICKET_ESTADOS.includes(p.estado);
   lugar.innerHTML = `
+    ${conTicket ? `<p><button type="button" class="secundario" id="b-ticket">Ticket del préstamo</button></p>
+      <p class="pista">Datos del préstamo y las cuotas que faltan con sus vencimientos, para mandarle al cliente.</p>` : ""}
     ${conContrato ? `<p><button type="button" class="secundario" id="b-contrato">Contrato (borrador)</button></p>
       <p class="pista">Sale con los datos del préstamo y renglones para completar a mano la CI y los datos del prestamista. El texto legal lo revisás con tu abogado.</p>` : ""}
     ${pagos.length === 0 ? '<p class="pista">Sin pagos: los recibos aparecen acá cuando se registra un pago.</p>' : `
@@ -436,6 +456,7 @@ async function cargarDocumentos(p, conContrato) {
     ${pagos.slice(0, 12).map((x) => `<tr${x.anulado ? ' class="anulado"' : ""}><td>${fecha(x.fecha_pago)}${x.anulado ? " (anulado)" : ""}</td><td class="n">${x.anulado ? `<s>${fmt(x.importe)}</s>` : fmt(x.importe)}</td><td>${botonRecibo(x.evento_id)}</td></tr>`).join("")}
     </tbody></table>`}`;
   atarRecibos(lugar);
+  atarTicket($("#b-ticket"), p.prestamo_id);
   $("#b-contrato")?.addEventListener("click", (e) => prepararDocumento(e.currentTarget, async (J) => {
     const [d, D] = await Promise.all([leer(sb.rpc("documento_contrato", { p_prestamo_id: p.prestamo_id })), documentos()]);
     return { doc: D.pdfContrato(J, d, hoyNegocio()), archivo: D.nombreArchivo(`contrato-${d.referencia}`, d.cliente?.nombre), titulo: `Contrato ${d.referencia}` };
@@ -884,6 +905,8 @@ async function vistaPrestamo(pr, opciones = {}) {
       ${par.modo === "manual" ? `<span>Primer pago</span><span>${fecha(par.primer_pago)}</span>` : ""}` : ""}
       ${din ? `<span>Pagado hasta</span><span>${esc(din.fecha_corte)}</span>` : ""}
     </div>
+    ${opciones.ticket && TICKET_ESTADOS.includes(p.estado) ? `<div class="alerta a-verde" id="ticket-entrega"><p><strong>Préstamo entregado.</strong> Podés mandarle al cliente el ticket con los datos del préstamo y sus cuotas.</p>
+      <p><button type="button" id="b-ticket-entrega">Ticket para el cliente</button></p></div>` : ""}
     <div id="acciones"></div>
     <h3>Historial</h3>
     <div id="historial"><p class="pista">Leyendo…</p></div>
@@ -895,6 +918,7 @@ async function vistaPrestamo(pr, opciones = {}) {
   cargarHistorial(pr);
   cargarConstancias(pr);
   if (din || par) cargarDocumentos(p, !!par);
+  atarTicket($("#b-ticket-entrega"), pr);
   cargarComprobantesPrestamo(pr);
   $("#volver").addEventListener("click", () => vistaPrestamos().catch((err) => aviso(err.message, "error")));
   $("#ir-ficha")?.addEventListener("click", () => vistaFicha(p.cliente_id).catch((err) => aviso(err.message, "error")));
@@ -1002,7 +1026,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         dia_fijo: fd.get("dia") ? entero(fd.get("dia")) : null,
         ...ultEntrega.extra
       };
-    }, recargar, async (d) => {
+    }, () => vistaPrestamo(pr, { ticket: true }), async (d) => {
       const s = await sim();
       if (!s?.ok) throw new Error(s?.error ?? "Revisá la fecha del primer pago.");
       const plazo = avisosPlazo(s);
@@ -1074,7 +1098,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         comision_envio: entero(fd.get("comision") || 0),
         ...ultEntrega.extra
       };
-    }, recargar, async (d) => {
+    }, () => vistaPrestamo(pr, { ticket: true }), async (d) => {
       const n = Number(ag?.estado_json?.numero_cuotas);
       let s = null;
       if (Number.isInteger(n) && n >= 1) {
@@ -1426,7 +1450,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.54";
+export const VERSION_APP = "0.55";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -1527,7 +1551,7 @@ async function ejecutarPendiente(p) {
     }
   }
   borrarPendiente();
-  await vistaPrestamo(p.prestamo_id);
+  await vistaPrestamo(p.prestamo_id, { ticket: hasta === 3 });
   aviso(hasta === 1 ? `Solicitud guardada: ${p.nombre} pide ${fmt(p.monto)}. La aprobás o rechazás desde el préstamo.` : hasta === 2 ? `Listo: préstamo de ${fmt(p.monto)} aprobado para ${p.nombre}. Falta la entrega.` : `Listo: préstamo de ${fmt(p.monto)} entregado a ${p.nombre}.`);
   return true;
 }
