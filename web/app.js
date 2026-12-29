@@ -5,6 +5,20 @@ const VIENE_DE_INVITACION = /(^|[#&?])type=(invite|recovery)(&|$)/.test(globalTh
 const sb = createClient(SUPABASE_URL, SUPABASE_CLAVE_PUBLICABLE);
 const $ = (s, r = document) => r.querySelector(s);
 const contenido = $("#contenido");
+let ROL = null;
+const NIVEL_ROL = { super_admin: 0, administrador: 1, supervisor: 2, operador_creditos: 3, cajero: 4, cobrador: 4, solo_lectura: 5 };
+const puede = (n) => ROL === null || (NIVEL_ROL[ROL] ?? 5) <= n;
+function aplicarMenuRol() {
+  const ver = (sel, n) => document.querySelectorAll(sel).forEach((b) => {
+    b.hidden = !puede(n);
+  });
+  ver('#menu button[data-vista="clientes"], .cajon-grupos [data-ir="clientes"]', 3);
+  ver('.cajon-grupos [data-ir="solicitud"], .cajon-grupos [data-ir="alta"], #i-visitas', 3);
+  ver("#i-cobrado, #i-resumen, #i-arqueo", 2);
+  ver('#menu button[data-vista="copia"], .cajon-grupos [data-ir="copia"]', 2);
+  const ced = document.querySelector("#i-cedulas");
+  if (ced) ced.hidden = ROL === null || !puede(1);
+}
 const fmt = (n) => n === null || n === void 0 ? "-" : Number(n).toLocaleString("es-PY");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 function aviso(texto, tipo = "ok") {
@@ -260,7 +274,7 @@ function htmlControles({ entrega = true } = {}) {
     <label><span><input type="checkbox" name="evaluacion"> Evalué hoy al cliente y su capacidad de pago</span></label>
     <label data-c="primer" hidden><span data-texto-primer></span> ${motivo("aut_primer")}</label>
     <label data-c="cuotas" hidden><span data-texto-cuotas></span> ${motivo("aut_cuotas")}</label>
-    ${EXCEPCIONES.map((r) => `<label data-c="exc_${r}" hidden>Excepción por ${esc(REGLAS[r].toLowerCase())} (Administrador o Supervisor). Motivo ${motivo(`exc_${r}`)}</label>`).join("")}
+    ${EXCEPCIONES.map((r) => `<label data-c="exc_${r}" hidden>Excepción por ${esc(REGLAS[r].toLowerCase())} (${r === "REVISION_VENCIDA" ? "solo el Administrador" : "Administrador o Supervisor"}). Motivo ${motivo(`exc_${r}`)}</label>`).join("")}
     <label data-c="duplicado" hidden>Por qué el teléfono repetido no es un problema ${motivo("resolucion")}</label>
     ${entrega ? `<label data-c="tope" hidden><span data-texto-tope></span> ${motivo("aut_tope")}</label>` : ""}
     <p class="pista" data-c="admin" hidden>Las autorizaciones las da solo un Administrador y quedan con su nombre en el préstamo.</p>
@@ -320,7 +334,11 @@ function leerControles(fd, c, { aprobar = true, entrega = false } = {}) {
       aut.push({ regla: "CUOTAS", motivo: motivo("aut_cuotas", "la autorización de las cuotas") });
       out.filas.push([REGLAS.CUOTAS, aut[aut.length - 1].motivo]);
     }
+    if (aut.length && !puede(1)) throw new Error("Esta aprobación necesita la autorización del Administrador: la tiene que aprobar un Administrador.");
     if (aut.length) out.aprobar.autorizaciones = aut;
+    if (c.excepciones.includes("REVISION_VENCIDA") && !puede(1)) {
+      throw new Error("La excepción por revisión vencida la da solo el Administrador. Actualizá la revisión en la ficha o pedí que la apruebe un Administrador.");
+    }
     const exc = c.excepciones.map((r) => ({ regla: r, motivo: motivo(`exc_${r}`, `la excepción por ${REGLAS[r].toLowerCase()}`) }));
     if (exc.length) {
       out.aprobar.excepciones = exc;
@@ -332,6 +350,7 @@ function leerControles(fd, c, { aprobar = true, entrega = false } = {}) {
     }
   }
   if (entrega && c.tope) {
+    if (!puede(1)) throw new Error("Pasa el tope por cliente: la entrega la tiene que hacer un Administrador, con su autorización.");
     out.entregar.autorizaciones = [{ regla: "TOPE_CLIENTE", motivo: motivo("aut_tope", "la autorización del tope") }];
     out.filas.push([REGLAS.TOPE_CLIENTE, out.entregar.autorizaciones[0].motivo, "ambar"]);
   }
@@ -572,10 +591,6 @@ function atarFormaCuenta(form) {
   selF.addEventListener("change", pintar);
   pintar();
 }
-async function saldoCaja(id) {
-  const filas = await leer(sb.from("asiento_lineas").select("debe,haber").eq("cuenta", "1.1.01").eq("instrumento_id", id));
-  return filas.reduce((s, f) => s + Number(f.debe) - Number(f.haber), 0);
-}
 const ESTADOS = {
   solicitado: "Solicitado",
   aprobado: "Aprobado",
@@ -616,9 +631,11 @@ async function vistaInicio() {
     // v0.45: ajustes de arqueo que esperan la confirmacion de este usuario
   ]);
   const pu = await leer(sb.rpc("permisos_usuarios")).catch(() => null);
+  ROL = pu && "rol" in pu ? pu.rol ?? "sin_rol" : null;
+  aplicarMenuRol();
   const pComp = await leerEspacioComp();
   const diasDe = new Map((Array.isArray(vencen) ? vencen : []).map((v) => [v.prestamo_id, v]));
-  const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
+  const saldos = lista.map((c) => Number(c.saldo ?? 0));
   const totalCaja = saldos.reduce((s, x) => s + Number(x ?? 0), 0);
   const porAprobar = prestamos.filter((p) => p.estado === "solicitado");
   const porEntregar = prestamos.filter((p) => p.estado === "aprobado");
@@ -646,7 +663,7 @@ async function vistaInicio() {
   contenido.innerHTML = `
     <section class="inicio-caja" id="i-caja">
       <p class="hoy">${esc(diaHoy())}</p>
-      <p class="titulo-dato">Total en caja</p>
+      <p class="titulo-dato">Total en cuentas</p>
       <p class="caja-total">${fmt(totalCaja)}</p>
       <p class="caja-detalle">${lista.map((c, i) => `<span>${esc(c.nombre)} ${fmt(saldos[i])}</span>`).join("")}</p>
     </section>
@@ -669,7 +686,7 @@ async function vistaInicio() {
     true
   ) : ""}
       ${tarea("i-hoy", "Cobros de hoy", cobrosTxt, aCobrar.length || cobros === null ? "Cobrar" : "Ver", "i-cobros", "", atrasados.length > 0)}
-      ${porAprobar.length ? tarea(
+      ${porAprobar.length && puede(2) ? tarea(
     "i-aprobar",
     `Esperan tu aprobación (${porAprobar.length})`,
     `${fmt(porAprobar.reduce((s, p) => s + Number(p.monto_solicitado ?? 0), 0))} pedidos`,
@@ -677,7 +694,7 @@ async function vistaInicio() {
     "i-revisar",
     filasDe(porAprobar, (p) => p.monto_solicitado)
   ) : ""}
-      ${porEntregar.length ? tarea(
+      ${porEntregar.length && puede(2) ? tarea(
     "i-entregar",
     `Aprobados, falta entregar (${porEntregar.length})`,
     `${masCerca === null ? "" : `La más próxima: ${diasTxt(masCerca)}. `}Una aprobación vence a los ${PARAM.dias_aprobacion} días si no se entrega.`,
@@ -707,14 +724,14 @@ async function vistaInicio() {
     "",
     pComp.estado !== "ok"
   ) : ""}
-      ${porAprobar.length || porEntregar.length ? "" : `<p class="pista">No hay solicitudes esperando ni préstamos esperando la entrega.</p>`}
+      ${!puede(2) || porAprobar.length || porEntregar.length ? "" : `<p class="pista">No hay solicitudes esperando ni préstamos esperando la entrega.</p>`}
     </div>
-    <h3>Crear</h3>
+    ${puede(3) ? `<h3>Crear</h3>
     <div class="crear"><button type="button" id="i-prestamo">Nueva solicitud</button>
-      <button type="button" id="i-cliente" class="secundario">Nuevo cliente</button></div>
+      <button type="button" id="i-cliente" class="secundario">Nuevo cliente</button></div>` : ""}
     <p class="pista pie-inicio"><span id="i-cuentas">${activos} ${activos === 1 ? "préstamo activo" : "préstamos activos"} y ${nClientes} ${nClientes === 1 ? "cliente" : "clientes"}.</span>
       <span class="version">Versión de la app: ${VERSION_APP}</span></p>`;
-  $("#i-prestamo").addEventListener("click", () => {
+  $("#i-prestamo")?.addEventListener("click", () => {
     marcarMenu("prestamos");
     vistaSolicitud().catch((err) => aviso(err.message, "error"));
   });
@@ -739,7 +756,7 @@ async function vistaInicio() {
     marcarMenu("inicio");
     vistaComprobantes().catch((err) => aviso(err.message, "error"));
   });
-  $("#i-cliente").addEventListener("click", () => {
+  $("#i-cliente")?.addEventListener("click", () => {
     marcarMenu("clientes");
     vistaAltaCliente().catch((err) => aviso(err.message, "error"));
   });
@@ -758,7 +775,7 @@ async function vistaPrestamos() {
   const activos = [...clientes.values()].filter((c) => c.estado !== "inactivo");
   contenido.innerHTML = `
     <h2>Préstamos</h2>
-    <p class="botones"><button id="nuevo">Nueva solicitud</button>
+    <p class="botones">${puede(3) ? `<button id="nuevo">Nueva solicitud</button>` : ""}
       <button id="por-aprobar" class="secundario">Solicitudes por aprobar${prestamos.some((p) => p.estado === "solicitado") ? ` (${prestamos.filter((p) => p.estado === "solicitado").length})` : ""}</button></p>
     ${prestamos.length === 0 ? "<p>Todavía no hay préstamos.</p>" : `
     <table><thead><tr><th>Cliente</th><th>Estado</th><th class="n">Monto</th><th class="n">Saldo capital</th></tr></thead>
@@ -766,7 +783,7 @@ async function vistaPrestamos() {
       <td>${esc(clientes.get(p.cliente_id)?.nombre ?? "-")}</td><td>${est(p.estado)}</td>
       <td class="n">${fmt(p.monto_aprobado ?? p.monto_solicitado)}</td><td class="n">${fmt(p.saldo_capital)}</td></tr>`).join("")}
     </tbody></table>`}`;
-  $("#nuevo").addEventListener("click", () => vistaSolicitud().catch((err) => aviso(err.message, "error")));
+  $("#nuevo")?.addEventListener("click", () => vistaSolicitud().catch((err) => aviso(err.message, "error")));
   $("#por-aprobar").addEventListener("click", () => vistaSolicitudesPorAprobar().catch((err) => aviso(err.message, "error")));
   avisoPendiente(contenido, vistaPrestamos);
   const estadoDe = new Map(prestamos.map((p) => [p.prestamo_id, p.estado]));
@@ -852,6 +869,7 @@ async function controlesEntrega(pr, cl, monto, estado = null) {
     if (frenoCi) throw new Error(`${frenoCi} No se puede entregar.`);
     if (noCoincide) throw new Error(lineaDomicilio(dom)[0] + " Se puede cargar una visita nueva que lo confirme o cerrar sin entregar.");
     if (faltaVisita) {
+      if (fd.get("ent_sin_visita") === "on" && !puede(1)) throw new Error("La entrega sin visita la autoriza solo el Administrador: la tiene que hacer él.");
       if (fd.get("ent_sin_visita") !== "on") {
         throw new Error(`Falta la visita al domicilio por ${textoPorDomicilio(dom)}: cargala en Visitas al domicilio, o marcá la entrega sin visita (autorización del Administrador).`);
       }
@@ -869,6 +887,7 @@ async function controlesEntrega(pr, cl, monto, estado = null) {
       filas.push(["Evaluación del cliente", "Renovada hoy"]);
     }
     if (tope) {
+      if (!puede(1)) throw new Error(`Pasa el tope de ${fmt(PARAM.tope_cliente)} por cliente: la entrega la tiene que hacer un Administrador, con su autorización.`);
       const m = String(fd.get("aut_tope") ?? "").trim();
       if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo de la autorización del tope (al menos ${MOTIVO_MIN} letras).`);
       extra.autorizaciones = [...extra.autorizaciones ?? [], { regla: "TOPE_CLIENTE", motivo: m }];
@@ -894,7 +913,7 @@ async function vistaPrestamo(pr, opciones = {}) {
   contenido.innerHTML = `
     <p><button class="secundario" id="volver">← Préstamos</button></p>
     <h2>${esc(clientes.get(p.cliente_id)?.nombre ?? "Préstamo")} ${est(p.estado)}</h2>
-    ${p.cliente_id ? `<p><button class="secundario" id="ir-ficha">Ficha del cliente</button></p>` : ""}
+    ${p.cliente_id && puede(3) ? `<p><button class="secundario" id="ir-ficha">Ficha del cliente</button></p>` : ""}
     <div class="datos">
       <span>Monto solicitado</span><span>${fmt(p.monto_solicitado)}</span>
       <span>Monto aprobado</span><span>${fmt(p.monto_aprobado)}</span>
@@ -925,53 +944,10 @@ async function vistaPrestamo(pr, opciones = {}) {
   const acc = $("#acciones");
   const recargar = () => vistaPrestamo(pr);
   if (p.estado === "solicitado") {
-    let m = null;
-    try {
-      m = await margenCliente(p.cliente_id, pr);
-    } catch {
-    }
-    const nCuotas = ag?.estado_json?.numero_cuotas;
-    const enDomicilio = ag?.estado_json?.captacion_in_situ;
-    const nombre = clientes.get(p.cliente_id)?.nombre ?? "(sin nombre)";
-    acc.innerHTML = `
-      <div id="b-aprobar"><strong>Aprobar</strong>
-        ${m ? `<div class="datos">
-          <span>Capital en la calle</span><span>${fmt(m.capital)} de ${fmt(PARAM.tope_cliente)}</span>
-          ${m.aprobado ? `<span>Aprobado sin desembolsar</span><span>${fmt(m.aprobado)}</span>` : ""}
-          <span>Préstamos activos</span><span${m.libres <= 0 ? ' class="t-rojo"' : ""}>${fmt(m.activos)} de ${PARAM.max_prestamos}</span>
-          <span>Podés aprobar hasta</span><span class="${m.maximo > 0 && m.libres > 0 ? "t-verde" : "t-rojo"}">${fmt(m.maximo)}</span>
-        </div>
-        ${m.libres <= 0 ? `<p class="alerta a-rojo">Ya tiene ${fmt(m.activos)} préstamos activos o aprobados; el máximo es ${PARAM.max_prestamos}.</p>` : ""}
-        ${m.maximo < Number(p.monto_solicitado) ? `<p class="alerta a-ambar">Lo que pidió supera el máximo por ${fmt(Number(p.monto_solicitado) - m.maximo)}: para entregarlo hace falta la autorización del Administrador.</p>` : ""}` : `<p class="alerta a-ambar">No se pudo leer cuánto tiene el cliente en la calle. Revisá el monto con cuidado.</p>`}
-        <p class="pista">Pidió ${fmt(p.monto_solicitado)} en ${nCuotas ? cuotaN(nCuotas) : "- cuotas"}. Al aprobar elegís cómo se calcula (valor de la cuota o tasa) y ves el resumen antes de confirmar.</p>
-        <div id="notas-sol"></div>
-        ${enDomicilio === false ? `<p class="pista">La solicitud no se tomó en el domicilio del cliente: el domicilio se verifica con una visita (Visitas al domicilio).</p>` : ""}
-        <div><button type="button" id="ir-aprobar">Aprobar</button></div></div>
-      <form id="f-rechazar"><strong>Rechazar</strong>
-        <label>Motivo <input name="motivo" maxlength="300" required></label>
-        <div><button type="submit" class="secundario">Rechazar</button></div></form>`;
-    $("#ir-aprobar").addEventListener("click", () => vistaAprobarSolicitud(pr).catch((err) => aviso(err.message, "error")));
-    leerNotasSolicitud(pr).then((n) => {
-      const l = $("#notas-sol");
-      if (l) l.innerHTML = htmlNotasSolicitud(n);
-    }).catch(() => {
-    });
-    formulario(
-      $("#f-rechazar"),
-      "credito_rechazar",
-      (fd) => ({ prestamo_id: pr, motivo: String(fd.get("motivo")) }),
-      recargar,
-      (d) => revisarAntes({
-        titulo: "¿Rechazar este préstamo?",
-        filas: [
-          ["Cliente", nombre],
-          ["Monto solicitado", fmt(p.monto_solicitado)],
-          ["Motivo", d.motivo]
-        ],
-        alertas: [["El rechazo no se puede deshacer. Para prestarle después hay que cargar un préstamo nuevo.", "rojo"]],
-        confirmar: "Rechazar"
-      })
-    );
+    acc.innerHTML = puede(2) ? `<p class="pista">Esta solicitud se aprueba o se rechaza en su pantalla.</p><p><button type="button" id="ir-aprobar">Aprobar o rechazar la solicitud</button></p>` : `<p class="pista">Esta solicitud la aprueba o la rechaza un Supervisor o el Administrador.</p>`;
+    $("#ir-aprobar")?.addEventListener("click", () => vistaAprobarSolicitud(pr).catch((err) => aviso(err.message, "error")));
+  } else if (p.estado === "aprobado" && !puede(2)) {
+    acc.innerHTML = `<p class="pista">Aprobado, falta la entrega. La entrega la hace un Supervisor o el Administrador.</p>`;
   } else if (p.estado === "aprobado" && (await leer(sb.rpc("modo_prestamo_app", { p_prestamo_id: pr })))[0]?.modo === "manual") {
     const [md] = await leer(sb.rpc("modo_prestamo_app", { p_prestamo_id: pr }));
     const n = Number(ag?.estado_json?.numero_cuotas);
@@ -1055,7 +1031,7 @@ async function vistaPrestamo(pr, opciones = {}) {
     const textoTasa = (t) => String(Math.round(t * 1e6) / 1e4).replace(".", ",");
     let ultEntrega = { extra: {}, filas: [], alertas: [] };
     acc.innerHTML = `
-      <form id="f-desembolso"><strong>Desembolsar</strong>
+      <form id="f-desembolso"><strong>Entregar</strong>
         ${ce.html}
         ${cond ? `<p class="pista" id="cond-aprobadas">Aprobado con ${esc(textoTasa(tasaAprobada))} % mensual, ${esc(FRECUENCIA[cond.frecuencia]?.toLowerCase() ?? cond.frecuencia)}. Cambiarlo pide la autorización del Administrador con motivo.</p>` : `<p class="alerta a-ambar" id="cond-aprobadas">La aprobación no guardó la tasa ni la frecuencia (se aprobó con una versión anterior). Para entregar hace falta la autorización del Administrador con motivo.</p>`}
         <label>Sale de <select name="caja" required>${opcionesCaja}</select></label>
@@ -1066,7 +1042,7 @@ async function vistaPrestamo(pr, opciones = {}) {
           <label>Comisión de envío <input name="comision" inputmode="numeric" value="0"></label>
         </div>
         <label data-cambio${cond ? " hidden" : ""}>Motivo del cambio (autorización del Administrador) <input name="aut_cambio" maxlength="300" autocomplete="off"></label>
-        <div><button type="submit">Desembolsar ${fmt(p.monto_aprobado)}</button></div></form>`;
+        <div><button type="submit">Entregar ${fmt(p.monto_aprobado)}</button></div></form>`;
     const fDes = $("#f-desembolso");
     const leerTasa = (fd) => Number(String(fd.get("tasa")).replace(",", ".")) / 100;
     const hayCambio = (fd) => !cond || Math.round(leerTasa(fd) * 1e6) !== Math.round(tasaAprobada * 1e6) || fd.get("frecuencia") !== cond.frecuencia;
@@ -1080,6 +1056,7 @@ async function vistaPrestamo(pr, opciones = {}) {
       const tasa = cambio ? leida : tasaAprobada;
       ultEntrega = ce.leerEntrega(fd);
       if (cambio) {
+        if (!puede(1)) throw new Error("Cambiar la tasa o la frecuencia aprobadas lo autoriza solo el Administrador: dejalas como se aprobaron o pedí que entregue un Administrador.");
         const m = String(fd.get("aut_cambio") ?? "").trim();
         if (m.length < MOTIVO_MIN) throw new Error(`Escribí el motivo del cambio de tasa o frecuencia (al menos ${MOTIVO_MIN} letras).`);
         const antes = cond ? `${textoTasa(tasaAprobada)} % ${cond.frecuencia}` : "sin guardar";
@@ -1142,6 +1119,8 @@ async function vistaPrestamo(pr, opciones = {}) {
         confirmar: "Entregar"
       });
     });
+  } else if (COBRABLES.includes(p.estado) && !puede(4)) {
+    acc.innerHTML = `<p class="pista">Los pagos los registran el Cajero, el Operador, el Supervisor o el Administrador.</p>`;
   } else if (COBRABLES.includes(p.estado)) {
     const c = await cobroDe(pr);
     const atraso = c && Number(c.dias_atraso) > 0;
@@ -1159,7 +1138,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         <label>Forma de pago ${selectForma()}</label>
         <label>Entra a <select name="caja" required>${opcionesCaja}</select></label>
         <label>Importe que entrega el cliente <input name="importe" inputmode="numeric" value="${sugerido || ""}" required></label>
-        ${c && Number(c.mora) > 0 ? `<details><summary>Exonerar mora (Supervisor hasta la mitad; más, el Administrador)</summary>
+        ${c && Number(c.mora) > 0 && puede(2) ? `<details><summary>Exonerar mora (Supervisor hasta la mitad; más, el Administrador)</summary>
           <label>Monto a exonerar <input name="exonerada" inputmode="numeric" autocomplete="off"></label>
           <label>Motivo <input name="motivo" maxlength="500" autocomplete="off"></label>
           <p class="pista">El importe que entrega el cliente baja en lo que se exonera. Queda con tu nombre y el motivo.</p></details>` : ""}
@@ -1230,7 +1209,7 @@ async function vistaPrestamo(pr, opciones = {}) {
     agregarDevolverPago(pr, recargar);
     if (opciones?.cobrar) $("#f-pago").scrollIntoView({ block: "start" });
   }
-  if (p.estado === "aprobado") agregarCierreSinEntrega(acc, p, clientes.get(p.cliente_id)?.nombre ?? "(sin nombre)", recargar);
+  if (p.estado === "aprobado" && puede(1)) agregarCierreSinEntrega(acc, p, clientes.get(p.cliente_id)?.nombre ?? "(sin nombre)", recargar);
 }
 function agregarCierreSinEntrega(acc, p, nombre, recargar) {
   acc.insertAdjacentHTML("beforeend", `
@@ -1299,11 +1278,12 @@ function htmlCobro(c, hoy) {
     ${prom ? `<p class="alerta a-${prom[1]}">${prom[0]}: ${fmt(c.promesa_monto)} para el ${fecha(c.promesa_fecha)}</p>` : ""}
     ${c.ultima_gestion ? `<span class="pista">Última gestión: ${esc(GESTION[c.ultima_gestion] ?? c.ultima_gestion)}, ${esc(fechaHora(c.ultima_gestion_en))}</span>` : ""}
     <p class="botones">
+      ${!puede(4) ? `<button type="button" class="secundario" data-ver>Ver préstamo</button>` : `
       ${wa ? `<a class="boton" data-g="WHATSAPP" data-plantilla="${msg.plantilla}" href="${esc(`${wa}?text=${encodeURIComponent(msg.texto)}`)}" target="_blank" rel="noopener">WhatsApp</a>` : ""}
       ${c.telefono ? `<a class="boton" data-g="LLAMADA" href="tel:${esc(c.telefono)}">Llamar</a>` : ""}
       <button type="button" class="secundario" data-ver>Ver préstamo</button>
       <button type="button" data-cobrar="${c.prestamo_id}">Cobrar</button>
-      <button type="button" class="secundario" data-promesa="${c.prestamo_id}">Promesa</button>
+      <button type="button" class="secundario" data-promesa="${c.prestamo_id}">Promesa</button>`}
     </p>
     <form class="f-promesa" hidden><strong>Promesa de pago</strong>
       <p class="pista">Solo se anota: la mora corre igual. Se marca cumplida si paga ese monto hasta esa fecha.</p>
@@ -1353,12 +1333,14 @@ async function reintentarPendientes() {
 async function vistaCobros() {
   contenido.innerHTML = `<h2>Cobros de hoy</h2><p class="pista">Leyendo…</p>`;
   let preparar = null;
-  try {
-    await comando("cobros_preparar", crypto.randomUUID(), {});
-  } catch (err) {
-    preparar = err.message;
+  if (puede(4)) {
+    try {
+      await comando("cobros_preparar", crypto.randomUUID(), {});
+    } catch (err) {
+      preparar = err.message;
+    }
   }
-  const pendientes = await reintentarPendientes();
+  const pendientes = puede(4) ? await reintentarPendientes() : "";
   const filas = await leer(sb.rpc("cobros_de_hoy"));
   const proximas = await leer(sb.rpc("proximas_cuotas")).catch(() => []);
   const porPr = new Map(proximas.map((p) => [p.prestamo_id, p]));
@@ -1403,6 +1385,7 @@ async function vistaCobros() {
       marcarMenu("prestamos");
       vistaPrestamo(pr).catch((err) => aviso(err.message, "error"));
     }));
+    if (!puede(4)) return;
     li.querySelector("[data-cobrar]").addEventListener("click", () => {
       marcarMenu("prestamos");
       vistaPrestamo(pr, { cobrar: true }).catch((err) => aviso(err.message, "error"));
@@ -1450,7 +1433,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.55";
+export const VERSION_APP = "0.56";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -1575,7 +1558,7 @@ function avisosPlazo(s) {
   }
   return { fila: [venc.length > 1 ? "Interés hasta el último pago" : "Interés del plazo", enPlazo], alertas, tasaAlta, pronto };
 }
-function htmlResumen(s, modo) {
+function htmlResumen(s, modo, { estimado = false } = {}) {
   if (!s) return `<p class="pista">Completá monto, cuotas y ${modo === "manual" ? "valor de la cuota" : "tasa"} para ver el resumen.</p>`;
   if (!s.ok) return `<p class="alerta a-rojo">${esc(s.error)}</p>`;
   const venc = s.vencimientos ?? [];
@@ -1589,8 +1572,8 @@ function htmlResumen(s, modo) {
     <span>Cuotas</span><span>${cuotaN(s.cuotas)} de ${fmt(s.cuota)}, ${esc(FRECUENCIA[s.frecuencia]?.toLowerCase() ?? s.frecuencia)}</span>
     <span>${modo === "manual" ? "Tasa mensual resultante" : "Tasa mensual"}</span><span${plazo.tasaAlta ? ' class="t-ambar"' : ""}>${pct(s.tasa_mensual)}</span>
     <span>Seguro (10% del interés)</span><span>${fmt(s.seguro)}</span>
-    <span>Primer pago</span><span${plazo.pronto ? ' class="t-ambar"' : ""}>${fecha(venc[0])}</span>
-    <span>Último pago</span><span>${fecha(venc[venc.length - 1])}</span>
+    <span>Primer pago${estimado ? " (propuesto)" : ""}</span><span${plazo.pronto ? ' class="t-ambar"' : ""}>${fecha(venc[0])}</span>
+    <span>Último pago${estimado ? " (propuesto)" : ""}</span><span>${fecha(venc[venc.length - 1])}</span>
     <span>Mora por atraso</span><span>${esc(mora)}</span>
   </div>${plazo.alertas.map(([t, c]) => `<p class="alerta a-${c}">${esc(t)}</p>`).join("")}`;
 }
@@ -1690,7 +1673,7 @@ async function formularioSolicitud(cl, nombre) {
       <h3>Lo que pide</h3>
       <div class="fila">
         <label>Monto que pide <input name="monto" inputmode="numeric" required></label>
-        <label>En cuántas cuotas <input name="cuotas" type="number" min="1" max="60" inputmode="numeric" required></label>
+        <label>En cuántas cuotas <input name="cuotas" type="number" min="1" max="360" inputmode="numeric" required></label>
       </div>
       <fieldset class="opciones"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
         <label><span><input type="radio" name="domicilio" value="si"> Sí, en su casa</span></label>
@@ -1763,7 +1746,7 @@ async function formularioSolicitud(cl, nombre) {
       const monto = numero(fd.get("monto"));
       const cuotas = numero(fd.get("cuotas"));
       if (!monto) throw new Error("Falta el monto que pide el cliente.");
-      if (!cuotas || cuotas > 60) throw new Error("Falta en cuántas cuotas lo quiere pagar (de 1 a 60).");
+      if (!cuotas || cuotas > 360) throw new Error(`Falta en cuántas cuotas lo quiere pagar (de 1 a 360). Más de ${PARAM.max_cuotas} pide la autorización del Administrador al aprobar.`);
       const dom = fd.get("domicilio") === "si" ? true : fd.get("domicilio") === "no" ? false : null;
       if (dom === null) throw new Error("Indicá si tomaste la solicitud en el domicilio del cliente.");
       const extraDom = {};
@@ -1792,6 +1775,17 @@ async function formularioSolicitud(cl, nombre) {
       const palabras = String(fd.get("palabras") ?? "").trim();
       if (palabras) notas.palabras = palabras;
       if (notas.frecuencia === "OTRA" && !notas.palabras) throw new Error("Con “otra” frecuencia, escribí en la nota cuál dijo el cliente.");
+      const filasSol = [
+        ["Cliente", nombre],
+        ["Monto que pide", fmt(monto)],
+        ["Cuotas", String(cuotas)],
+        ["Dónde se tomó", dom ? "En el domicilio del cliente" : "En otro lugar, por teléfono o por WhatsApp"]
+      ];
+      if (dom) filasSol.push(["El domicilio", extraDom.domicilio_coincide ? "Coincide con la ficha" : `No coincide: ${extraDom.domicilio_nota}`, extraDom.domicilio_coincide ? void 0 : "rojo"]);
+      filasSol.push(["CI vista en persona", "Foto y nombre verificados"]);
+      const alertasSol = [];
+      if (dom && !extraDom.domicilio_coincide) alertasSol.push(["Con el domicilio que no coincide, la entrega queda frenada y no se exceptúa.", "rojo"]);
+      if (!await revisarAntes({ titulo: "Revisá la solicitud", filas: filasSol, alertas: alertasSol, confirmar: "Guardar la solicitud" })) return;
       const pr = crypto.randomUUID();
       const pendiente = {
         prestamo_id: pr,
@@ -1885,7 +1879,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
   const opcionesCliente = sol ? activos.filter((c) => c.cliente_id === clientePre) : activos;
   const hoy = hoyNegocio();
   contenido.innerHTML = `
-    <p><button class="secundario" id="volver">${sol ? "← Préstamo" : "← Préstamos"}</button></p>
+    <p><button class="secundario" id="volver">${sol ? "← Solicitudes por aprobar" : "← Préstamos"}</button></p>
     <h2>${sol ? "Aprobar la solicitud" : "Nuevo préstamo"}</h2>
     ${sol ? `<h3>Lo que registró la solicitud</h3><div id="sol-registro">${htmlNotasSolicitud(sol.notas, sol)}</div>
       <h3>Condición del cliente hoy</h3><div id="sol-condicion"><p class="pista">Leyendo…</p></div>
@@ -1909,10 +1903,11 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
         <label data-solo="frances" hidden>Tasa mensual (%) <input name="tasa" inputmode="decimal" value="20"></label>
       </div>
       <label>Frecuencia <select name="frecuencia">${Object.entries(FRECUENCIA).map(([k, t]) => `<option value="${k}">${t}</option>`).join("")}</select></label>
-      <div class="fila" data-solo="manual">
+      <div class="fila" data-solo="${sol ? "solo-al-entregar" : "manual"}">
         <label data-dia>Día fijo de pago (opcional, 1 a 31) <input name="dia" type="number" min="1" max="31" inputmode="numeric"></label>
         <label>Primer pago <input name="primer" type="date" value="${primerPagoSugerido(hoy, "mensual", null)}"></label>
       </div>
+      ${sol ? `<p class="pista" data-solo="manual" id="primer-al-entregar">La fecha del primer pago y el día fijo se eligen al entregar. El resumen usa la fecha que se propone hoy.</p>` : ""}
       <p class="pista" data-solo="frances" hidden>En el sistema francés las cuotas vencen cada 30, 15 o 7 días desde la entrega.</p>
       ${sol ? `<h3>Domicilio</h3><div id="sol-domicilio"><p class="pista">Leyendo…</p></div>` : `<fieldset class="opciones" id="c-solicitud"><legend>¿Tomaste la solicitud en el domicilio del cliente?</legend>
         <label><span><input type="radio" name="domicilio" value="si"> Sí, en su casa</span></label>
@@ -1927,14 +1922,15 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       <div id="resumen">${htmlResumen(null, "manual")}</div>
       ${sol?.cuotas ? `<p class="pista">Las cuotas salen de la solicitud (${cuotaN(sol.cuotas)}); las podés cambiar según tu criterio.</p>` : ""}
       <p class="botones"><button type="button" class="secundario" id="cancelar">Cancelar</button>
-        ${sol ? `<button type="submit" id="solo-aprobar">Aprobar</button>` : `<button type="button" class="secundario" id="solo-solicitud">Guardar solo la solicitud</button>
+        ${sol ? puede(2) ? `<button type="submit" id="solo-aprobar">Aprobar</button>` : "" : `<button type="button" class="secundario" id="solo-solicitud">Guardar solo la solicitud</button>
         <button type="submit">Crear préstamo</button>`}</p>
     </form>
-    ${sol ? `<form id="f-rechazar-sol"><h3>Rechazar la solicitud</h3>
+    ${sol && !puede(2) ? `<p class="pista" id="sol-solo-sup">La aprueba o la rechaza un Supervisor o el Administrador.</p>` : ""}
+    ${sol && puede(2) ? `<form id="f-rechazar-sol"><h3>Rechazar la solicitud</h3>
       <p class="pista">Si no se le presta, se rechaza con el motivo. Así el cliente puede cargar otra solicitud más adelante.</p>
       <label>Motivo <input name="motivo" maxlength="300" required></label>
       <div><button type="submit" class="secundario">Rechazar</button></div></form>` : ""}`;
-  if (sol) {
+  if (sol && $("#f-rechazar-sol")) {
     formulario(
       $("#f-rechazar-sol"),
       "credito_rechazar",
@@ -1953,7 +1949,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
     );
   }
   const form = $("#f-nuevo");
-  const volver = () => (sol ? vistaPrestamo(sol.prestamo_id) : vistaPrestamos()).catch((err) => aviso(err.message, "error"));
+  const volver = () => (sol ? vistaSolicitudesPorAprobar() : vistaPrestamos()).catch((err) => aviso(err.message, "error"));
   $("#volver").addEventListener("click", volver);
   $("#cancelar").addEventListener("click", volver);
   avisoPendiente(contenido, () => vistaNuevoPrestamo(clientePre, sol));
@@ -2059,7 +2055,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
     const s = await leer(sb.rpc("simular_prestamo_nuevo", p));
     if (mio !== turno) return null;
     ultima = { p, s };
-    $("#resumen").innerHTML = htmlResumen(s, p.p_modo);
+    $("#resumen").innerHTML = htmlResumen(s, p.p_modo, { estimado: Boolean(sol) });
     return s;
   };
   const programar = () => {
@@ -2134,6 +2130,17 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
         if (!monto) throw new Error("Falta el monto que pide el cliente.");
         if (!cuotas || cuotas > 60) throw new Error("Falta el número de cuotas (de 1 a 60).");
         leerSolicitud();
+        if (!await revisarAntes({
+          titulo: "Revisá la solicitud",
+          confirmar: "Guardar la solicitud",
+          filas: [
+            ["Cliente", nombre],
+            ["Monto que pide", fmt(monto)],
+            ["Cuotas", String(cuotas)],
+            ["Dónde se tomó", extraSolicitud.captacion_in_situ ? "En el domicilio del cliente" : "En otro lugar, por teléfono o por WhatsApp"],
+            ["CI vista en persona", "Foto y nombre verificados"]
+          ]
+        })) return;
         const pendiente2 = {
           prestamo_id: pr,
           cliente_id: cl,
@@ -2178,6 +2185,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       const venc = s.vencimientos;
       const plazo = avisosPlazo(s);
       alertas.push(...plazo.alertas);
+      if (sol) alertas.push(["Las fechas son propuestas: el primer pago se fija al entregar.", "ambar"]);
       const ok = await revisarAntes({
         titulo: hasta === 2 ? "Revisá antes de aprobar" : sol ? "Revisá antes de aprobar y entregar" : "Revisá antes de crear el préstamo",
         filas: [
@@ -2191,8 +2199,8 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
           ["Interés", `${fmt(s.interes)} (${pct(s.interes / s.monto)})`],
           plazo.fila,
           [p.p_modo === "manual" ? "Tasa mensual resultante" : "Tasa mensual", pct(s.tasa_mensual), plazo.tasaAlta ? "ambar" : void 0],
-          ["Primer pago", fecha(venc[0]), plazo.pronto ? "ambar" : void 0],
-          ["Último pago", fecha(venc[venc.length - 1])],
+          [sol ? "Primer pago (propuesto)" : "Primer pago", fecha(venc[0]), plazo.pronto ? "ambar" : void 0],
+          [sol ? "Último pago (propuesto)" : "Último pago", fecha(venc[venc.length - 1])],
           ["Solicitud tomada en el domicilio", enDomicilio() === null ? "Sin dato" : enDomicilio() ? "Sí" : "No"],
           ["Domicilio", lineaDomicilio(domSol)[0], domSol?.estado === "VERIFICADO" ? void 0 : domSol?.estado === "NO_COINCIDE" ? "rojo" : "ambar"],
           ...ctrl.filas,
@@ -2232,6 +2240,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
   atarFormaCuenta(form);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
+    if (sol && !puede(2)) return;
     seguir(sol ? 2 : 3, form.querySelector("button[type=submit]"));
   });
   $("#solo-solicitud")?.addEventListener("click", (e) => seguir(1, e.currentTarget));
@@ -2386,7 +2395,7 @@ const GRUPOS_FICHA = [
     ["apellido2", "Segundo apellido", 60],
     ["tipo_documento", "Documento", 10, "doc", true],
     ["cedula", "Número de CI (solo números)", 30, "numero", true],
-    ["fecha_nacimiento", "Fecha de nacimiento", 10, "fecha"]
+    ["fecha_nacimiento", "Fecha de nacimiento (necesaria para prestar)", 10, "fecha"]
   ]],
   ["Contacto", [
     ["telefono", "Teléfono principal", 30, "tel", true],
@@ -3018,43 +3027,15 @@ async function vistaFicha(cl, guardado) {
         ...datosFicha(fd, fijo ? { canal_captacion: f.canal_captacion, canal_descripcion: f.canal_descripcion ?? "" } : {}, true),
         ...String(fd.get("motivo") ?? "").trim() ? { motivo: String(fd.get("motivo")).trim() } : {}
       }),
-      (resultado) => vistaFicha(cl, resultado)
+      (resultado) => vistaFicha(cl, resultado),
+      (d) => revisarCambiosFicha(f, d, cliente.nombre)
     );
     ed.scrollIntoView({ block: "nearest" });
   });
 }
-const pctMora = (v) => v === null || v === void 0 ? "la del préstamo" : `${String(Number(v)).replace(".", ",")}%`;
-function leerPct(texto, campo, min, max, vacio) {
-  const t = String(texto ?? "").trim().replace("%", "").trim();
-  if (t === "" && vacio) return null;
-  if (!/^\d{1,3}([.,]\d{1,2})?$/.test(t)) throw new Error(`${campo}: escribí un número con hasta 2 decimales, por ejemplo 2,24.`);
-  const n = Number(t.replace(",", "."));
-  if (n < min || n > max) throw new Error(`${campo}: va de ${String(min).replace(".", ",")} a ${max}.`);
-  return n;
-}
-async function vistaAjustesMora() {
-  const [actual] = await leer(sb.rpc("ajustes_mora"));
-  const cambios = await leer(sb.rpc("ajustes_mora_historial")).catch(() => []);
-  const a = actual ?? {};
-  contenido.innerHTML = `<h2>Ajustes de mora</h2>
-    <div class="datos">
-      <span>Tasa de mora por mes</span><span id="m-tasa">${esc(pctMora(a.tasa_mensual_pct))}</span>
-      <span>Días de gracia</span><span id="m-gracia">${esc(String(a.dias_gracia ?? "-"))}</span>
-      <span>Recargo sobre la mora</span><span id="m-recargo">${esc(pctMora(a.punitorio_pct ?? 0))}</span></div>
-    <p class="pista">La mora nunca pasa la tasa del préstamo: si el préstamo es al 5% por mes, la mora usa como mucho 5%.
-      El recargo se suma encima de la tasa. Un cambio vale desde hoy en adelante; no cambia lo ya cobrado.</p>
-    ${a.puede_cambiar ? `<form id="f-mora" class="formulario">
-      <label>Tasa de mora por mes (%)<input name="tasa" inputmode="decimal" placeholder="en blanco: la del préstamo"
-        value="${a.tasa_mensual_pct === null || a.tasa_mensual_pct === void 0 ? "" : esc(String(Number(a.tasa_mensual_pct)).replace(".", ","))}"></label>
-      <label>Días de gracia<input name="gracia" inputmode="numeric" required value="${esc(String(a.dias_gracia ?? 15))}"></label>
-      <label>Recargo sobre la mora (%)<input name="recargo" inputmode="decimal" required value="${esc(String(Number(a.punitorio_pct ?? 0)).replace(".", ","))}"></label>
-      <label>Motivo del cambio<input name="motivo" required minlength="10" maxlength="300"></label>
-      <p class="botones"><button type="submit">Guardar ajustes</button></p></form>` : `<p class="pista" id="m-solo-admin">Solo un Administrador puede cambiar estos valores.</p>`}
-    <h3>Cambios</h3>
-    ${cambios.length ? `<table id="m-cambios"><thead><tr><th>Fecha</th><th>Tasa</th><th class="n">Gracia</th><th>Recargo</th><th>Quién</th><th>Motivo</th></tr></thead><tbody>
-      ${cambios.map((c) => `<tr><td>${esc(fechaCorta(c.creado_en))}</td><td>${esc(pctMora(c.tasa_mensual_pct))}</td><td class="n">${esc(String(c.dias_gracia))}</td>
-        <td>${esc(pctMora(c.punitorio_pct))}</td><td>${esc(c.quien ?? "-")}</td><td>${esc(c.motivo ?? "")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">Todavía no hubo cambios.</p>`}
-    ${a.puede_cambiar ? `<h3>Cédulas</h3>
+async function vistaCedulas() {
+  contenido.innerHTML = `<h2>Cédulas</h2>
+
       <div id="ci-estado"><p class="pista">Leyendo el estado de las cédulas...</p></div>
       <p class="pista">Desde la cédula mínima el sistema guarda solo los 3 últimos dígitos y una huella. Las fichas cargadas antes
         pueden tener la CI completa: este botón las pasa a la forma nueva, todas juntas. No se deshace. Mientras quede alguna,
@@ -3064,7 +3045,7 @@ async function vistaAjustesMora() {
       <form id="f-buscar-ci-hist"><label>Buscar una CI también en las versiones anteriores de las fichas
         <input name="cedula" inputmode="numeric" autocomplete="off" placeholder="CI completa, solo números"></label>
         <button type="submit" class="secundario">Buscar</button></form>
-      <div id="hallados-ci-hist"></div>` : ""}`;
+      <div id="hallados-ci-hist"></div>`;
   const estadoCi = async () => {
     const lugar = $("#ci-estado");
     if (!lugar) return;
@@ -3083,7 +3064,12 @@ async function vistaAjustesMora() {
         ${e?.clave_version ? "" : `<p class="alerta a-ambar" id="ci-sin-clave">Antes de cargar, buscar o reducir cédulas hay que registrar la clave del servidor. Hacelo una sola vez, después de guardar la clave fuera de Supabase.</p>
         <p class="botones"><button type="button" id="registrar-clave">Registrar la clave de la cédula</button></p><div id="registrar-clave-r"></div>`}`;
       $("#registrar-clave")?.addEventListener("click", async (ev) => {
-        if (!window.confirm("¿Registrar la clave de la cédula que tiene el servidor? Se hace una sola vez y no se cambia desde la app.")) return;
+        if (!await revisarAntes({
+          titulo: "¿Registrar la clave de la cédula?",
+          filas: [["Qué hace", "Registra la clave que tiene el servidor"]],
+          alertas: [["Se hace una sola vez y no se cambia desde la app.", "ambar"]],
+          confirmar: "Registrar la clave"
+        })) return;
         ev.target.disabled = true;
         try {
           await comando("cedula_clave_registrar", crypto.randomUUID(), {});
@@ -3120,7 +3106,12 @@ async function vistaAjustesMora() {
   });
   $("#reducir-ci")?.addEventListener("click", async (ev) => {
     const lugar = $("#reducir-ci-r");
-    if (!window.confirm("¿Pasar todas las CI completas guardadas a sus 3 últimos dígitos y su huella? No se deshace.")) return;
+    if (!await revisarAntes({
+      titulo: "¿Reducir las cédulas guardadas?",
+      filas: [["Qué hace", "Pasa todas las CI completas a sus 3 últimos dígitos y su huella"]],
+      alertas: [["No se deshace.", "rojo"]],
+      confirmar: "Reducir las cédulas"
+    })) return;
     ev.target.disabled = true;
     try {
       const r = await comando("cedula_reducir", crypto.randomUUID(), {});
@@ -3131,6 +3122,59 @@ async function vistaAjustesMora() {
       ev.target.disabled = false;
     }
   });
+}
+function revisarCambiosFicha(f, d, nombre) {
+  const norm = (k, v) => NUMERICOS.includes(k) || k === "ingresos" ? soloDigitos(String(v ?? "")) : String(v ?? "").trim();
+  const dirCambia = (k) => String(f[k] ?? "").trim().toLowerCase() !== String(d[k] ?? "").trim().toLowerCase();
+  const nombreCanal = (v) => CANALES.find(([c]) => c === v)?.[1] ?? v;
+  const mostrar2 = (k, v) => {
+    v = NUMERICOS.includes(k) ? soloDigitos(String(v ?? "")) : v;
+    return !v ? "(vacío)" : k === "canal_captacion" ? nombreCanal(v) : k === "fecha_nacimiento" ? fecha(v) : k === "ingresos" ? fmt(soloDigitos(String(v))) : v;
+  };
+  const cambios = CAMPOS_FICHA.filter(([k]) => k !== "cedula" && k in d && norm(k, f[k]) !== norm(k, d[k]));
+  const filas = [["Cliente", nombre ?? "-"]];
+  for (const [k, t] of cambios) filas.push([t.replace(/ \(.*\)$/, ""), `${mostrar2(k, f[k])} → ${mostrar2(k, d[k])}`, "ambar"]);
+  if (d.cedula) filas.push(["Número de CI", `se cambia (terminada en ${d.cedula.slice(-3)})`, "ambar"]);
+  if (d.motivo) filas.push(["Motivo", d.motivo]);
+  const alertas = [];
+  if (!cambios.length && !d.cedula) alertas.push(["No cambiaste ningún dato.", "ambar"]);
+  if (["direccion", "barrio", "ciudad"].some(dirCambia)) {
+    alertas.push(["Cambia la dirección: hace falta una visita nueva al domicilio antes de entregarle plata.", "ambar"]);
+  }
+  return revisarAntes({ titulo: "Revisá los cambios de la ficha", filas, alertas, confirmar: "Guardar los cambios" });
+}
+const pctMora = (v) => v === null || v === void 0 ? "la del préstamo" : `${String(Number(v)).replace(".", ",")}%`;
+function leerPct(texto, campo, min, max, vacio) {
+  const t = String(texto ?? "").trim().replace("%", "").trim();
+  if (t === "" && vacio) return null;
+  if (!/^\d{1,3}([.,]\d{1,2})?$/.test(t)) throw new Error(`${campo}: escribí un número con hasta 2 decimales, por ejemplo 2,24.`);
+  const n = Number(t.replace(",", "."));
+  if (n < min || n > max) throw new Error(`${campo}: va de ${String(min).replace(".", ",")} a ${max}.`);
+  return n;
+}
+async function vistaAjustesMora() {
+  const [actual] = await leer(sb.rpc("ajustes_mora"));
+  const cambios = await leer(sb.rpc("ajustes_mora_historial")).catch(() => []);
+  const a = actual ?? {};
+  contenido.innerHTML = `<h2>Ajustes de mora</h2>
+    <div class="datos">
+      <span>Tasa de mora por mes</span><span id="m-tasa">${esc(pctMora(a.tasa_mensual_pct))}</span>
+      <span>Días de gracia</span><span id="m-gracia">${esc(String(a.dias_gracia ?? "-"))}</span>
+      <span>Recargo sobre la mora</span><span id="m-recargo">${esc(pctMora(a.punitorio_pct ?? 0))}</span></div>
+    <p class="pista">La mora nunca pasa la tasa del préstamo: si el préstamo es al 5% por mes, la mora usa como mucho 5%.
+      El recargo se suma encima de la tasa. Un cambio vale desde hoy en adelante; no cambia lo ya cobrado.</p>
+    ${a.puede_cambiar ? `<form id="f-mora" class="formulario">
+      <label>Tasa de mora por mes (%)<input name="tasa" inputmode="decimal" placeholder="en blanco: la del préstamo"
+        value="${a.tasa_mensual_pct === null || a.tasa_mensual_pct === void 0 ? "" : esc(String(Number(a.tasa_mensual_pct)).replace(".", ","))}"></label>
+      <label>Días de gracia<input name="gracia" inputmode="numeric" required value="${esc(String(a.dias_gracia ?? 15))}"></label>
+      <label>Recargo sobre la mora (%)<input name="recargo" inputmode="decimal" required value="${esc(String(Number(a.punitorio_pct ?? 0)).replace(".", ","))}"></label>
+      <label>Motivo del cambio<input name="motivo" required minlength="10" maxlength="300"></label>
+      <p class="botones"><button type="submit">Guardar ajustes</button></p></form>` : `<p class="pista" id="m-solo-admin">Solo un Administrador puede cambiar estos valores.</p>`}
+    <h3>Cambios</h3>
+    ${cambios.length ? `<table id="m-cambios"><thead><tr><th>Fecha</th><th>Tasa</th><th class="n">Gracia</th><th>Recargo</th><th>Quién</th><th>Motivo</th></tr></thead><tbody>
+      ${cambios.map((c) => `<tr><td>${esc(fechaCorta(c.creado_en))}</td><td>${esc(pctMora(c.tasa_mensual_pct))}</td><td class="n">${esc(String(c.dias_gracia))}</td>
+        <td>${esc(pctMora(c.punitorio_pct))}</td><td>${esc(c.quien ?? "-")}</td><td>${esc(c.motivo ?? "")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">Todavía no hubo cambios.</p>`}
+`;
   const form = $("#f-mora");
   if (!form) return;
   formulario(form, "mora_ajustar", (fd) => {
@@ -3191,7 +3235,7 @@ async function vistaLoCobrado(clave = "mes") {
   contenido.innerHTML = `<h2>Lo cobrado</h2>
     <p class="botones" id="c-periodos">${PERIODOS.map(([k, t]) => `<button data-p="${k}" class="${k === clave ? "" : "secundario"}">${t}</button>`).join("")}</p>
     <p class="pista" id="c-rango">${esc(titulo)}</p>
-    ${r.cuadra === false || r.fondo_cuadra === false ? `<p class="alerta a-rojo" id="c-no-cuadra">Estos números no cuadran con la caja${r.cuadra === false ? ` (diferencia ${fmt(r.diferencia)})` : ""}. No los uses y avisame.</p>` : ""}
+    ${r.cuadra === false || r.fondo_cuadra === false ? `<p class="alerta a-rojo" id="c-no-cuadra">Estos números no cuadran con la caja${r.cuadra === false ? ` (diferencia ${fmt(r.diferencia)})` : ""}. No los uses y avisá al Administrador.</p>` : ""}
     <div class="datos" id="c-totales">
       <span>Entró a la caja</span><span id="c-caja">${fmt(r.entro_caja)}</span>
       ${filas.map(([t, v]) => `<span>${esc(t)}</span><span>${fmt(v)}</span>`).join("")}</div>
@@ -3489,7 +3533,7 @@ const montoDe = (t) => {
 async function vistaGastos(clave = "mes") {
   const { desde, hasta } = rangoPeriodo(clave);
   const [g, lista] = await Promise.all([leer(sb.rpc("gastos_periodo", { p_desde: desde, p_hasta: hasta })), cajas()]);
-  const saldos = await Promise.all(lista.map((c) => saldoCaja(c.id)));
+  const saldos = lista.map((c) => Number(c.saldo ?? 0));
   const cajaDe = new Map(lista.map((c, i) => [c.id, { ...c, saldo: saldos[i] }]));
   const cuentas = Array.isArray(g.cuentas) ? g.cuentas : [];
   const nombreCuenta = new Map(cuentas.map((c) => [c.cuenta, c.nombre]));
@@ -3690,6 +3734,7 @@ const SENTIDO_DUENO = {
   "negocio_devuelve": "El negocio le devuelve al dueño (sale)",
   "dueño_toma": "El dueño saca plata (sale)"
 };
+const SENTIDO_ENTRA = ["dueño_presta"];
 const opcionesCuentas = (lista, conSaldo = true) => lista.filter((c) => c.activa && c.tipo).map((c) => `<option value="${esc(c.id)}">${esc(c.nombre)}${conSaldo ? ` (hay ${fmt(c.saldo)})` : ""}</option>`).join("");
 async function vistaCaja() {
   const [lista, per] = await Promise.all([cajas(), leer(sb.rpc("permisos_cuentas"))]);
@@ -3811,9 +3856,11 @@ async function vistaCaja() {
     }, async (d) => {
       const o = lista.find((c) => c.id === d.origen), x = lista.find((c) => c.id === d.destino);
       const queda = (o?.saldo ?? 0) - d.monto;
+      const fx = formaPase(o?.tipo, x?.tipo);
       return revisarAntes({ titulo: "Revisá el pase entre cuentas", filas: [
         ["Sale de", o?.nombre ?? ""],
         ["Entra a", x?.nombre ?? ""],
+        ["Forma", fx ? formaEntrega(fx) : "la decide la base al registrar"],
         ["Monto", fmt(d.monto)],
         ["Queda en " + (o?.nombre ?? "la cuenta"), fmt(queda), queda < 0 ? "rojo" : void 0],
         ...d.fecha ? [["Fecha", fechaCorta(d.fecha), "ambar"]] : []
@@ -3825,16 +3872,23 @@ async function vistaCaja() {
     const motivo = String(fd.get("motivo") ?? "").trim();
     if (!motivo) throw new Error("Escribí el motivo.");
     return { instrumento_id: fd.get("caja"), forma: fd.get("forma"), sentido: fd.get("sentido"), monto: montoDe(fd.get("monto")), motivo };
-  }, recargar, async (d) => revisarAntes({
-    titulo: "Revisá el movimiento del dueño",
-    filas: [
-      ["Qué pasa", SENTIDO_DUENO[d.sentido]],
-      ["Cuenta", `${lista.find((c) => c.id === d.instrumento_id)?.nombre ?? ""}, ${formaEntrega(d.forma)}`],
-      ["Monto", fmt(d.monto)],
-      ["Motivo", d.motivo]
-    ],
-    confirmar: "Registrar"
-  }));
+  }, recargar, async (d) => {
+    const cu = lista.find((c) => c.id === d.instrumento_id);
+    const sale = !SENTIDO_ENTRA.includes(d.sentido);
+    const queda = (cu?.saldo ?? 0) + (sale ? -d.monto : d.monto);
+    return revisarAntes({
+      titulo: "Revisá el movimiento del dueño",
+      filas: [
+        ["Qué pasa", SENTIDO_DUENO[d.sentido]],
+        ["Cuenta", `${cu?.nombre ?? ""}, ${formaEntrega(d.forma)}`],
+        ["Monto", fmt(d.monto)],
+        ["Queda en la cuenta", fmt(queda), queda < 0 ? "rojo" : void 0],
+        ["Motivo", d.motivo]
+      ],
+      alertas: queda < 0 ? [["No alcanza: la base lo va a frenar.", "rojo"]] : [],
+      confirmar: "Registrar"
+    });
+  });
   const fCap = $("#f-capital");
   if (fCap) {
     let op = "capital_aporte";
@@ -3852,11 +3906,27 @@ async function vistaCaja() {
         aviso(r?.estado === "pendiente" ? 'Listo: el retiro queda pendiente hasta que otro Administrador lo confirme en "Retiros de capital". Si nadie lo confirma en 72 horas, vence y la plata no sale.' : "Listo.", "ok");
         await recargar();
       },
-      async (d) => revisarAntes({
-        titulo: op === "capital_aporte" ? "Revisá el aporte de capital" : "Revisá el retiro de capital",
-        filas: [["Cuenta", `${lista.find((c) => c.id === d.instrumento_id)?.nombre ?? ""}, ${formaEntrega(d.forma)}`], ["Monto", fmt(d.monto)]],
-        confirmar: "Registrar"
-      })
+      async (d) => {
+        const retiro = op !== "capital_aporte";
+        const cu = lista.find((c) => c.id === d.instrumento_id);
+        const queda = (cu?.saldo ?? 0) + (retiro ? -d.monto : d.monto);
+        const alertas = [];
+        const nAdm = retiro ? Number((await leer(sb.rpc("permisos_usuarios")).catch(() => null))?.administradores_activos ?? NaN) : NaN;
+        if (retiro && nAdm >= 2) alertas.push([`Queda pendiente: la plata sale recién cuando otro Administrador lo confirme en "Retiros de capital". Si nadie lo confirma en ${PLAZO_RETIRO_HORAS} horas, vence y no sale.`, "ambar"]);
+        else if (retiro && nAdm === 1) alertas.push(["Hay un solo Administrador: la plata sale ahora, sin segundo control, y queda marcado así.", "ambar"]);
+        else if (retiro) alertas.push(['Con dos o más Administradores, queda pendiente hasta que otro lo confirme en "Retiros de capital".', "ambar"]);
+        if (queda < 0) alertas.push(["No alcanza: la base lo va a frenar.", "rojo"]);
+        return revisarAntes({
+          titulo: retiro ? "Revisá el retiro de capital" : "Revisá el aporte de capital",
+          filas: [
+            ["Cuenta", `${cu?.nombre ?? ""}, ${formaEntrega(d.forma)}`],
+            ["Monto", fmt(d.monto)],
+            ["Queda en la cuenta", fmt(queda), queda < 0 ? "rojo" : void 0]
+          ],
+          alertas,
+          confirmar: "Registrar"
+        });
+      }
     );
   }
   $("#c-ver-retiros")?.addEventListener("click", () => vistaRetiros().catch((err) => aviso(err.message, "error")));
@@ -3889,6 +3959,7 @@ async function vistaCaja() {
     });
   }
 }
+const formaPase = (o, x) => !o || !x ? null : o === "caja" && x === "caja" ? "efectivo" : o === "caja" && x === "banco" ? "deposito" : o === "banco" && x === "caja" ? "efectivo" : o === "caja" || x === "caja" ? "giro" : "transferencia";
 const QUE_MOVIMIENTO = {
   entrega: "Entrega de préstamo",
   cobro: "Cobro",
@@ -3944,10 +4015,9 @@ const NOMBRE_ROL = {
 };
 const QUE_HACE_ROL = [
   ["administrador", "Todo el negocio: usuarios, configuración, caja, capital y reportes. Los retiros de capital los confirma otro Administrador."],
-  ["supervisor", "Control y reportes: aprueba y entrega préstamos, gastos y mora. No cambia la configuración ni crea usuarios."],
+  ["supervisor", "Control y reportes: aprueba y entrega préstamos, registra gastos y exonera mora hasta la mitad. No cambia la configuración ni crea usuarios."],
   ["operador_creditos", "Clientes y solicitudes de préstamo. Sin caja ni gastos."],
   ["cajero", "Cobra cuotas y ve lo que se debe. No crea préstamos."],
-  ["cobrador", "Igual que el Cajero: cobra cuotas y ve lo que se debe."],
   ["solo_lectura", "Mira sin cambiar nada."]
 ];
 const ESTADO_RETIRO = {
@@ -4089,7 +4159,7 @@ async function vistaComprobante(cmd, volver) {
   const max = Number(e?.max_por_movimiento ?? 3);
   const n = historial.length;
   const reemplazo = n > 0;
-  const puede = Boolean(e?.puede_cargar) && n < max;
+  const puede2 = Boolean(e?.puede_cargar) && n < max;
   const porQue = !e?.rol ? "Cargan comprobantes el Administrador, el Supervisor y el Operador." : !e?.segundo_factor ? "Para cargar hace falta el segundo factor. Volvé a entrar." : e?.estado === "lleno" ? "El espacio para fotos está lleno: no se cargan fotos nuevas." : n >= max ? `Este movimiento ya tiene ${max} fotos (la primera y dos reemplazos). No se aceptan más.` : "";
   const quien2 = (h) => h.es_vos ? "Vos" : h.correo ?? (h.rol ? `Otro usuario (${h.rol})` : "Otro usuario");
   contenido.innerHTML = `
@@ -4110,7 +4180,7 @@ async function vistaComprobante(cmd, volver) {
       ${h.motivo ? `<br><span class="pista-chica">Motivo del reemplazo: ${esc(h.motivo)}</span>` : ""}
       ${h.vigente ? "" : `<br><button type="button" class="secundario chico" data-ver="${esc(h.ruta)}">Ver esta foto</button>`}</li>`).join("")}</ul>` : ""}
     <h3>${reemplazo ? "Reemplazar la foto" : "Cargar la foto"}</h3>
-    ${puede ? `<form id="c-form">
+    ${puede2 ? `<form id="c-form">
       <label>Foto del comprobante <input type="file" name="foto" accept="image/*" required></label>
       <div id="c-vista"></div>
       ${reemplazo ? `<label>Motivo del reemplazo <textarea name="motivo" maxlength="300" required placeholder="Por qué se cambia la foto (al menos ${MOTIVO_MIN} letras)"></textarea></label>
@@ -4323,7 +4393,7 @@ async function vistaRetiros() {
     }
   }));
 }
-const ROLES_ASIGNABLES = ["supervisor", "operador_creditos", "cajero", "cobrador", "solo_lectura", "administrador"];
+const ROLES_ASIGNABLES = ["supervisor", "operador_creditos", "cajero", "solo_lectura", "administrador"];
 const CMD_USUARIOS = {};
 const cmdUsuarios = (k) => CMD_USUARIOS[k] ??= crypto.randomUUID();
 const textoAvisos = (a) => !a ? "" : a.sin_servicio ? " El aviso por correo quedó guardado: sale cuando se conecte el servicio de correo." : a.enviados ? " Le mandamos el aviso por correo." : a.pendientes ? " El aviso por correo no salió todavía; se reintenta solo." : "";
@@ -4557,6 +4627,14 @@ async function vistaUsuarios(mensaje = "") {
     f.addEventListener("submit", async (e) => {
       e.preventDefault();
       const b = f.querySelector('button[type="submit"]');
+      const nombreNuevo = f.elements.nombre_usuario.value.trim();
+      const si = await revisarAntes({
+        titulo: "Revisá el nombre de usuario",
+        confirmar: "Poner el nombre",
+        filas: [["Usuario", x.correo ?? "-"], ["Nombre de usuario", nombreNuevo]],
+        alertas: [["El nombre se pone una sola vez: después no se cambia desde la app.", "ambar"]]
+      });
+      if (!si) return;
       b.disabled = true;
       aviso("");
       try {
@@ -5182,7 +5260,7 @@ function abrirPedidoAjuste(q, l, administradores = 2) {
       if (descripcion.length < 10) throw new Error("Escribí qué pasó con la diferencia (10 letras como mínimo).");
       return { arqueo_id: q.arqueo_id, instrumento_id: l.instrumento_id, descripcion };
     },
-    () => vistaArqueo(`<div class="alerta a-verde" id="a-pedido"><strong>Ajuste pedido.</strong> Lo tiene que confirmar otro Administrador antes de 72 horas. Hasta entonces el libro no cambia.${administradores < 2 ? " Hoy hay un solo Administrador activo: el pedido queda esperando hasta que haya dos." : ""}</div>`),
+    () => vistaArqueo(`<div class="alerta a-verde" id="a-pedido"><strong>Ajuste pedido.</strong> Lo tiene que confirmar otro Administrador antes de 72 horas. Hasta entonces el libro no cambia.${administradores < 2 ? " Hoy hay un solo Administrador activo: nadie lo puede confirmar, así que este pedido va a vencer sin cambiar el libro." : ""}</div>`),
     (d) => revisarAntes({
       titulo: "Pedir el ajuste",
       filas: [["Cuenta", l.nombre], ["Diferencia", textoDif(l.diferencia), Number(l.diferencia) < 0 ? "rojo" : "ambar"], ["Qué pasó", d.descripcion]],
@@ -5307,7 +5385,12 @@ const ACCIONES_MENU = {
   "i-comprobantes": () => {
     marcarMenu("inicio");
     return vistaComprobantes();
+  },
+  "i-cedulas": () => {
+    marcarMenu("inicio");
+    return vistaCedulas();
   }
+  // v0.56
 };
 function abrirCajon() {
   $("#cajon").hidden = false;
