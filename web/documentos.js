@@ -19,6 +19,10 @@ export function lineasRecibo(d) {
   filas.push(["par", "Préstamo", `${d.prestamo?.referencia ?? "-"}, ${gs(d.prestamo?.monto)}`]);
   if (d.prestamo?.entregado_el) filas.push(["par", "Entregado el", fechaDoc(d.prestamo.entregado_el)]);
   filas.push(["raya"]);
+  if (Number(d.descuento) > 0) {
+    filas.push(["par", "Se debía", gs(Number(d.total) + Number(d.descuento))]);
+    filas.push(["par", "Descuento por cancelación", `- ${gs(d.descuento)}`]);
+  }
   filas.push(["grande", "Recibimos", gs(d.total)]);
   filas.push(["par", "Forma de pago", FORMAS[d.forma] ?? "Sin dato"]);
   for (const c of d.cubre ?? []) {
