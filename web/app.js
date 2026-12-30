@@ -634,6 +634,7 @@ async function vistaInicio() {
   ROL = pu && "rol" in pu ? pu.rol ?? "sin_rol" : null;
   aplicarMenuRol();
   const pComp = await leerEspacioComp();
+  const pDiag = await leer(sb.rpc("diagnostico_aviso")).catch(() => null);
   const diasDe = new Map((Array.isArray(vencen) ? vencen : []).map((v) => [v.prestamo_id, v]));
   const saldos = lista.map((c) => Number(c.saldo ?? 0));
   const totalCaja = saldos.reduce((s, x) => s + Number(x ?? 0), 0);
@@ -668,6 +669,7 @@ async function vistaInicio() {
       <p class="caja-detalle">${lista.map((c, i) => `<span>${esc(c.nombre)} ${fmt(saldos[i])}</span>`).join("")}</p>
     </section>
     <h2 class="solo-lector">Inicio</h2>
+    ${avisoDiagnostico(pDiag)}
     <div class="cifras">
       ${cifra("Cobrar hoy", cobros === null ? "-" : fmt(montoHoy))}
       ${cifra("Atrasados", cobros === null ? "-" : String(atrasados.length), atrasados.length ? " c-ambar" : "")}
@@ -736,6 +738,10 @@ async function vistaInicio() {
     vistaSolicitud().catch((err) => aviso(err.message, "error"));
   });
   $("#i-cobros").addEventListener("click", () => mostrar("cobros"));
+  $("#i-ver-diag")?.addEventListener("click", () => {
+    marcarMenu("inicio");
+    vistaDiagnostico().catch((err) => aviso(err.message, "error"));
+  });
   $("#i-ver-arqueo")?.addEventListener("click", () => {
     marcarMenu("inicio");
     vistaArqueo().catch((err) => aviso(err.message, "error"));
@@ -1506,7 +1512,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.58";
+export const VERSION_APP = "0.59";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -5417,6 +5423,83 @@ async function confirmarAjusteArqueo(a, boton) {
     boton.disabled = false;
   }
 }
+function avisoDiagnostico(d) {
+  if (!d || !d.rojo && !d.sin_noche) return "";
+  const titulos = Array.isArray(d.ultima?.titulos) ? d.ultima.titulos : [];
+  const texto = d.rojo ? `El chequeo del dinero encontró ${titulos.length === 1 ? "algo que no cierra" : `${titulos.length} cosas que no cierran`}: ${esc(titulos.join(", "))}.` : d.ultima_noche ? `El chequeo de la noche no corre desde el ${esc(fechaHora(d.ultima_noche))}.` : "El chequeo de la noche todavía no corrió.";
+  return `<div class="alerta a-rojo diag-aviso" id="i-diag"><span>${texto}</span>
+    <button type="button" class="secundario" id="i-ver-diag">Ver diagnóstico</button></div>`;
+}
+const DIAG_EJEMPLO = (e) => Object.entries(e ?? {}).filter(([k]) => !/_id$/.test(k)).map(([k, v]) => `${esc(k)}: ${esc(typeof v === "number" ? fmt(v) : typeof v === "object" ? JSON.stringify(v) : v)}`).join(" · ");
+function filasChequeos(lista) {
+  return `<ul class="diag-lista">${lista.map((c) => `<li class="${c.ok ? "diag-ok" : "diag-mal"}">
+      <span class="diag-punto" aria-hidden="true">${c.ok ? "●" : "●"}</span>
+      <div><strong>${esc(c.titulo)}</strong> <span class="${c.ok ? "t-verde" : "t-rojo"}">${c.ok ? "Bien" : "Revisar"}</span>
+        <span class="pista">${esc(c.detalle ?? "")}</span>
+        ${!c.ok && Array.isArray(c.ejemplos) && c.ejemplos.length ? `<details><summary>Ver ${c.ejemplos.length === 1 ? "el caso" : `${c.ejemplos.length} casos`}</summary>
+          <ul class="diag-casos">${c.ejemplos.map((e) => `<li>${DIAG_EJEMPLO(e)}</li>`).join("")}</ul></details>` : ""}</div></li>`).join("")}</ul>`;
+}
+const numVersion = (v) => String(v ?? "0").split(".").map((x) => Number(x) || 0);
+export function versionVieja(app, minima) {
+  const a = numVersion(app), m = numVersion(minima);
+  for (let i = 0; i < Math.max(a.length, m.length); i++) {
+    if ((a[i] ?? 0) !== (m[i] ?? 0)) return (a[i] ?? 0) < (m[i] ?? 0);
+  }
+  return false;
+}
+async function vistaDiagnostico() {
+  contenido.innerHTML = `<h2>Diagnóstico</h2><p class="pista">Revisando…</p>`;
+  const t0 = performance.now();
+  let b = null, errBasico = null;
+  try {
+    b = await leer(sb.rpc("diagnostico_basico"));
+  } catch (err) {
+    errBasico = err.message;
+  }
+  const ms = Math.round(performance.now() - t0);
+  const { data: ses } = await sb.auth.getSession();
+  const correo = ses?.session?.user?.email ?? b?.usuario ?? "";
+  const minima = b?.version?.web_minima;
+  const vieja = minima ? versionVieja(VERSION_APP, minima) : false;
+  const esAdm = b?.rol === "administrador";
+  const fila = (ok, t, v) => `<tr><td><span class="${ok ? "t-verde" : "t-rojo"}" aria-hidden="true">●</span> ${t}</td><td>${v}</td></tr>`;
+  contenido.innerHTML = `<h2>Diagnóstico</h2>
+    <h3>Básico</h3>
+    <table class="diag-basico"><tbody>
+      ${fila(!errBasico, "Conexión con la base", errBasico ? esc(errBasico) : `Responde (${fmt(ms)} ms)`)}
+      ${fila(!errBasico && !vieja, "Versión de la pantalla", `${esc(VERSION_APP)}${minima ? ` (la base pide ${esc(minima)} o más)` : ""}${vieja ? ". Cerrá y abrí la app para que se actualice." : ""}`)}
+      ${fila(Boolean(b?.rol), "Usuario", `${esc(b?.nombre || correo || "-")}${b?.nombre && correo ? ` (${esc(correo)})` : ""}`)}
+      ${fila(Boolean(b?.rol), "Rol", esc(NOMBRE_ROL[b?.rol] ?? b?.rol ?? "Sin rol"))}
+      ${b?.negocio ? fila(true, "Negocio", esc(b.negocio)) : ""}
+    </tbody></table>
+    <h3>Chequeo del dinero</h3>
+    <div id="diag-dinero">${esAdm ? `<p class="pista">Leyendo el último chequeo…</p>` : `<p class="pista">Lo ve y lo corre el Administrador. Si algo no cierra, le aparece un aviso en su Inicio.</p>`}</div>`;
+  if (!esAdm) return;
+  const pintar = (c, titulo) => {
+    const lista = Array.isArray(c?.chequeos) ? c.chequeos : [];
+    $("#diag-dinero").innerHTML = `${c ? `<p class="${Number(c.rojos) ? "alerta a-rojo" : "alerta a-verde"}">${Number(c.rojos) ? `${Number(c.rojos) === 1 ? "Un punto para revisar" : `${Number(c.rojos)} puntos para revisar`}` : "Todo cierra"}. ${esc(titulo)}: ${esc(fechaHora(c.termino))}${c.origen === "noche" ? " (el de la noche)" : ""}.</p>
+      ${filasChequeos(lista)}` : `<p class="pista">Todavía no hay ningún chequeo guardado.</p>`}
+      <p class="botones"><button type="button" id="diag-correr">Revisar ahora</button></p>
+      <p class="pista">Solo lee: no cambia nada. La base lo corre sola cada noche a las 3 de la mañana.</p>`;
+    $("#diag-correr").addEventListener("click", async (e) => {
+      const boton = e.currentTarget;
+      boton.disabled = true;
+      boton.textContent = "Revisando…";
+      try {
+        pintar(await leer(sb.rpc("diagnostico_correr")), "Revisado ahora");
+      } catch (err) {
+        aviso(err.message, "error");
+        boton.disabled = false;
+        boton.textContent = "Revisar ahora";
+      }
+    });
+  };
+  try {
+    pintar(await leer(sb.rpc("diagnostico_ultima")), "Último chequeo");
+  } catch (err) {
+    $("#diag-dinero").innerHTML = `<p class="alerta a-rojo">${esc(err.message)}</p>`;
+  }
+}
 const VISTAS = { excel: vistaExcel, retiros: vistaRetiros, usuarios: vistaUsuarios, ajustes_mora: vistaAjustesMora, lo_cobrado: vistaLoCobrado, inicio: vistaInicio, cobros: vistaCobros, prestamos: vistaPrestamos, clientes: vistaClientes, caja: vistaCaja, copia: vistaCopia };
 function marcarMenu(nombre) {
   document.querySelectorAll("#menu button[data-vista]").forEach((b) => b.classList.toggle("activo", b.dataset.vista === nombre));
@@ -5500,8 +5583,13 @@ const ACCIONES_MENU = {
   "i-cedulas": () => {
     marcarMenu("inicio");
     return vistaCedulas();
-  }
+  },
   // v0.56
+  "i-diagnostico": () => {
+    marcarMenu("inicio");
+    return vistaDiagnostico();
+  }
+  // v0.59
 };
 function abrirCajon() {
   $("#cajon").hidden = false;
