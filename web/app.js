@@ -1206,10 +1206,83 @@ async function vistaPrestamo(pr, opciones = {}) {
     });
     $("#f-pago").insertAdjacentHTML("afterend", `<h3>Gestiones de cobro</h3><div id="gestiones"><p class="pista">Leyendo…</p></div>`);
     cargarGestiones(pr);
+    await agregarCancelarConDescuento(
+      pr,
+      nombre,
+      opcionesCaja,
+      (id) => listaCajas.find((x) => x.id === id)?.nombre ?? "Caja",
+      recargar
+    );
     agregarDevolverPago(pr, recargar);
     if (opciones?.cobrar) $("#f-pago").scrollIntoView({ block: "start" });
   }
   if (p.estado === "aprobado" && puede(1)) agregarCierreSinEntrega(acc, p, clientes.get(p.cliente_id)?.nombre ?? "(sin nombre)", recargar);
+}
+async function agregarCancelarConDescuento(pr, nombre, opcionesCaja, nombreCaja, recargar) {
+  let dp = null;
+  try {
+    [dp] = await leer(sb.rpc("descuento_posible", { p_prestamo_id: pr }));
+  } catch {
+    return;
+  }
+  if (!dp || !dp.puede) return;
+  const total = Number(dp.total_sin_descuento), fut = Number(dp.interes_futuro), tope = Number(dp.tope_mi_rol);
+  $("#f-pago").insertAdjacentHTML("afterend", `
+    <form id="f-descuento"><strong>Cancelar con descuento</strong>
+      <div class="datos">
+        <span>Para cancelar hoy, sin descuento</span><span id="d-sin">${fmt(total)}</span>
+        ${Number(dp.mora) > 0 ? `<span>De eso, mora</span><span>${fmt(dp.mora)}</span>` : ""}
+        <span>Interés de las cuotas sin vencer</span><span id="d-fut">${fmt(fut)}</span>
+        <span>Tu tope de descuento</span><span id="d-tope">${fmt(tope)}${dp.es_admin ? " (todo ese interés)" : ` (${esc(String(dp.pct_sin_admin))}% de ese interés)`}</span></div>
+      <p class="pista">El descuento sale solo del interés de las cuotas que todavía no vencen, nunca del capital ni del seguro.
+        El cliente paga el resto y el préstamo queda cancelado.${dp.es_admin ? "" : " Para un descuento mayor, lo hace el Administrador."}</p>
+      <label>Descuento <input name="descuento" inputmode="numeric" autocomplete="off" required></label>
+      <label>Motivo del descuento <input name="motivo_descuento" minlength="10" maxlength="500" autocomplete="off" required></label>
+      <label>Forma de pago ${selectForma()}</label>
+      <label>Entra a <select name="caja" required>${opcionesCaja}</select></label>
+      <p class="pista" id="d-paga">Paga: ${fmt(total)}</p>
+      <div><button type="submit">Cancelar con descuento</button></div></form>`);
+  const f = $("#f-descuento");
+  f.elements.descuento.addEventListener("input", () => {
+    let d = 0;
+    try {
+      d = entero(f.elements.descuento.value || 0);
+    } catch {
+      d = 0;
+    }
+    $("#d-paga").textContent = d > 0 && d <= Math.min(fut, tope) ? `Paga: ${fmt(total - d)}` : `Paga: ${fmt(total)}`;
+  });
+  formulario(f, "pago_con_descuento", (fd) => {
+    const desc = entero(fd.get("descuento"));
+    if (!(desc > 0)) throw new Error("Poné el descuento (mayor que cero).");
+    if (desc > fut) throw new Error(`El descuento pasa el interés de las cuotas sin vencer (${fmt(fut)}). El capital y el seguro no se descuentan.`);
+    if (desc > tope) throw new Error(`Tu rol descuenta hasta ${fmt(tope)}. Para más, lo hace el Administrador.`);
+    const motivo = String(fd.get("motivo_descuento") ?? "").trim();
+    if (motivo.length < MOTIVO_MIN) throw new Error(`Escribí el motivo del descuento (al menos ${MOTIVO_MIN} letras).`);
+    return {
+      prestamo_id: pr,
+      instrumento_id: fd.get("caja"),
+      forma: fd.get("forma"),
+      importe: total - desc,
+      descuento: desc,
+      motivo_descuento: motivo
+    };
+  }, async (res) => {
+    await recargar();
+    aviso(`Préstamo cancelado con ${fmt(res?.descuento ?? 0)} de descuento. El recibo está abajo, en Documentos.`, "ok");
+  }, (d) => revisarAntes({
+    titulo: "Revisá la cancelación con descuento",
+    filas: [
+      ["Cliente", nombre],
+      ["Sin descuento", fmt(total)],
+      ["Descuento", fmt(d.descuento), "ambar"],
+      ["Motivo", d.motivo_descuento],
+      ["Paga", fmt(d.importe)],
+      ["Entra a", `${nombreCaja(d.instrumento_id)}, ${formaEntrega(d.forma)}`]
+    ],
+    alertas: [["El préstamo queda cancelado. El descuento queda con tu nombre y el motivo, y no se puede deshacer.", "ambar"]],
+    confirmar: "Cancelar con descuento"
+  }));
 }
 function agregarCierreSinEntrega(acc, p, nombre, recargar) {
   acc.insertAdjacentHTML("beforeend", `
@@ -1433,7 +1506,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.56";
+export const VERSION_APP = "0.57";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -3175,6 +3248,8 @@ async function vistaAjustesMora() {
       ${cambios.map((c) => `<tr><td>${esc(fechaCorta(c.creado_en))}</td><td>${esc(pctMora(c.tasa_mensual_pct))}</td><td class="n">${esc(String(c.dias_gracia))}</td>
         <td>${esc(pctMora(c.punitorio_pct))}</td><td>${esc(c.quien ?? "-")}</td><td>${esc(c.motivo ?? "")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">Todavía no hubo cambios.</p>`}
 `;
+  await agregarAjusteDescuento(Boolean(a.puede_cambiar)).catch(() => {
+  });
   const form = $("#f-mora");
   if (!form) return;
   formulario(form, "mora_ajustar", (fd) => {
@@ -3199,6 +3274,42 @@ async function vistaAjustesMora() {
     ],
     alertas: [["Vale desde hoy para todos los préstamos. Lo ya cobrado no cambia.", "ambar"]],
     confirmar: "Cambiar la mora"
+  }));
+}
+async function agregarAjusteDescuento(puedeCambiar) {
+  let cambios = [];
+  try {
+    cambios = await leer(sb.from("parametros_descuento").select("version,pct_sin_admin,desde,motivo").order("version", { ascending: false }).limit(10));
+  } catch {
+    cambios = [];
+  }
+  const actual = cambios.length ? Number(cambios[0].pct_sin_admin) : 25;
+  contenido.insertAdjacentHTML("beforeend", `<h2>Descuento por cancelación anticipada</h2>
+    <div class="datos"><span>Supervisor, Operador y Cajero descuentan hasta</span><span id="d-pct">${actual}% del interés de las cuotas sin vencer</span>
+      <span>El Administrador descuenta hasta</span><span>todo ese interés</span></div>
+    <p class="pista">Nunca se descuenta capital ni seguro. Un cambio vale para los próximos cobros.</p>
+    ${puedeCambiar ? `<form id="f-desc-pct" class="formulario">
+      <label>Porcentaje (0 a 100)<input name="pct" inputmode="numeric" required value="${actual}"></label>
+      <label>Motivo del cambio<input name="motivo" required minlength="10" maxlength="500"></label>
+      <p class="botones"><button type="submit">Guardar porcentaje</button></p></form>` : ""}
+    ${cambios.length ? `<table id="d-cambios"><thead><tr><th>Fecha</th><th class="n">Porcentaje</th><th>Motivo</th></tr></thead><tbody>
+      ${cambios.map((c) => `<tr><td>${esc(fechaCorta(c.desde))}</td><td class="n">${esc(String(c.pct_sin_admin))}%</td><td>${esc(c.motivo ?? "")}</td></tr>`).join("")}</tbody></table>` : `<p class="pista">Sin cambios: vale el 25%.</p>`}`);
+  const form = $("#f-desc-pct");
+  if (!form) return;
+  formulario(form, "descuento_ajustar", (fd) => {
+    const t = String(fd.get("pct") ?? "").trim().replace("%", "").trim();
+    if (!/^\d{1,3}$/.test(t) || Number(t) > 100) throw new Error("Porcentaje: un número entero de 0 a 100.");
+    const motivo = String(fd.get("motivo") ?? "").trim();
+    if (motivo.length < MOTIVO_MIN) throw new Error(`Escribí el motivo del cambio (al menos ${MOTIVO_MIN} letras).`);
+    return { pct_sin_admin: Number(t), motivo };
+  }, () => vistaAjustesMora(), (d) => revisarAntes({
+    titulo: "Revisá el porcentaje de descuento",
+    filas: [
+      ["Supervisor, Operador y Cajero", `${actual}% → ${d.pct_sin_admin}%`, d.pct_sin_admin !== actual ? "ambar" : void 0],
+      ["Motivo", d.motivo]
+    ],
+    alertas: [["Vale para los próximos cobros. Lo ya cobrado no cambia.", "ambar"]],
+    confirmar: "Cambiar el porcentaje"
   }));
 }
 const SEGURO_JUNTO = true;
@@ -3324,7 +3435,7 @@ export function hojasExcel(r) {
       q.pagado,
       q.saldo,
       ORIGEN_EXCEL[q.origen] ?? q.origen,
-      q.modo === "tasa" ? "Por tasa el interés corre por días: el saldo es lo pendiente hoy de cada cuota vencida." : ""
+      q.modo === "tasa" ? "Por tasa el interés corre por días: el saldo es lo pendiente hoy de cada cuota vencida." : Number(q.descontado ?? 0) > 0 ? `Descuento por cancelación anticipada: ${Number(q.descontado).toLocaleString("es-PY")} (no entra en lo pagado).` : ""
     ]),
     totales: [{ col: 9, tipo: "sumasi", colCriterio: 11, distintoDe: sinPlan }, { col: 10, tipo: "suma" }]
   };
