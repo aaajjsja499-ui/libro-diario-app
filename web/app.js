@@ -126,9 +126,9 @@ function revisarAntes({ titulo, filas, alertas = [], confirmar }) {
     fondo.querySelector('button[data-r="no"]').focus();
   });
 }
-async function margenCliente(cl, excluir) {
+async function margenCliente(cl, excluir, viejo = null) {
   const prs = await leer(sb.rpc("ficha_prestamos_cliente", { p_cliente_id: cl }));
-  const calle = prs.filter((x) => x.en_la_calle);
+  const calle = prs.filter((x) => x.en_la_calle && x.prestamo_id !== viejo);
   const aprob = prs.filter((x) => x.estado === "aprobado" && x.prestamo_id !== excluir);
   const capital = calle.reduce((s, x) => s + Number(x.saldo_capital ?? 0), 0);
   const aprobado = aprob.reduce((s, x) => s + Number(x.monto ?? 0), 0);
@@ -427,6 +427,34 @@ async function prepararDocumento(boton, armar) {
   } finally {
     boton.disabled = false;
   }
+}
+async function renovacionDelNuevo(pr) {
+  try {
+    const [r] = await leer(sb.rpc("renovacion_del_nuevo", { p_prestamo_id: pr }));
+    if (!r?.es_renovacion) return null;
+    let viejo = null;
+    try {
+      [viejo] = await leer(sb.from("proyecciones_prestamo").select("prestamo_id,estado,saldo_capital").eq("prestamo_id", r.prestamo_viejo));
+    } catch {
+      viejo = null;
+    }
+    return { ...r, capital_viejo: Number(viejo?.saldo_capital ?? 0), estado_viejo: viejo?.estado ?? null };
+  } catch {
+    return null;
+  }
+}
+function sinElViejo(e, ren) {
+  if (!e || !ren?.abierto) return e;
+  const atrasado = ren.estado_viejo === "vencido" || Number(ren.mora) > 0;
+  return {
+    ...e,
+    prestamos_activos: Math.max(0, Number(e.prestamos_activos ?? 0) - 1),
+    prestamos_atrasados: Math.max(0, Number(e.prestamos_atrasados ?? 0) - (atrasado ? 1 : 0)),
+    capital_activo: Math.max(0, Number(e.capital_activo ?? 0) - ren.capital_viejo)
+  };
+}
+function refPrestamo(id) {
+  return `P-${String(id ?? "").replace(/-/g, "").slice(0, 8).toUpperCase()}`;
 }
 function botonRecibo(evento_id) {
   return `<button type="button" class="secundario chico" data-recibo="${esc(evento_id)}">Recibo</button>`;
@@ -914,7 +942,7 @@ async function cargarHistorial(pr) {
     <span class="pista">${esc(fechaHora(h.cuando))} · ${esc(quienHizo(h))}</span>
     ${h.motivo ? `<span class="pista">Motivo: ${esc(h.motivo)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-async function controlesEntrega(pr, cl, monto, estado = null) {
+async function controlesEntrega(pr, cl, monto, estado = null, capitalViejo = 0) {
   const [lista, e, dom] = await Promise.all([
     leer(sb.rpc("aprobados_por_entregar")).catch(() => []),
     estadoOtorgamiento(cl).catch(() => null),
@@ -924,7 +952,7 @@ async function controlesEntrega(pr, cl, monto, estado = null) {
   const v = (Array.isArray(lista) ? lista : []).find((x) => x.prestamo_id === pr) ?? null;
   const hoy = hoyNegocio();
   const evalVencida = !v?.evaluacion_el || String(v.evaluacion_vence_el).slice(0, 10) < hoy;
-  const quedaria = Number(e?.capital_activo ?? 0) + Number(monto ?? 0);
+  const quedaria = Math.max(0, Number(e?.capital_activo ?? 0) - Number(capitalViejo ?? 0)) + Number(monto ?? 0);
   const tope = Boolean(e) && quedaria > PARAM.tope_cliente;
   const d = v ? Number(v.dias_restantes) : null;
   const faltaVisita = dom?.estado === "FALTA";
@@ -1027,10 +1055,18 @@ async function vistaPrestamo(pr, opciones = {}) {
     const [md] = await leer(sb.rpc("modo_prestamo_app", { p_prestamo_id: pr }));
     const n = Number(ag?.estado_json?.numero_cuotas);
     const hoy = hoyNegocio();
-    const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado, ag?.estado_json);
+    const ren = await renovacionDelNuevo(pr);
+    const renueva = Boolean(ren?.abierto);
+    if (renueva && ren.razon) {
+      acc.innerHTML = `<p class="alerta a-ambar">Este préstamo renueva a ${esc(refPrestamo(ren.prestamo_viejo))}: ${esc(ren.razon)}</p>`;
+      return;
+    }
+    const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado, ag?.estado_json, renueva ? ren.capital_viejo : 0);
     let ultEntrega = { extra: {}, filas: [], alertas: [] };
+    const mora = renueva ? Number(ren.mora) : 0;
+    const totalViejo = renueva ? Number(ren.cuotas_pendiente) + mora : 0;
     acc.innerHTML = `
-      <form id="f-entrega-manual"><strong>Entregar</strong>
+      <form id="f-entrega-manual"><strong>${renueva ? "Renovar y entregar" : "Entregar"}</strong>
         ${ce.html}
         <div class="datos"><span>Cuotas</span><span>${cuotaN(n)} de ${fmt(md.cuota)}, ${esc(FRECUENCIA[md.frecuencia]?.toLowerCase() ?? md.frecuencia)}</span></div>
         <div class="fila">
@@ -1041,11 +1077,44 @@ async function vistaPrestamo(pr, opciones = {}) {
           <label>Sale de <select name="caja" required>${opcionesCaja}</select></label>
           <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option><option value="deposito">Depósito</option><option value="giro">Giro</option></select></label>
         </div>
-        ${htmlReparto()}
+        ${renueva ? "" : htmlReparto()}
+        ${renueva ? `<fieldset id="renovacion"><legend>Préstamo anterior ${esc(refPrestamo(ren.prestamo_viejo))}: se cobra entero</legend>
+          <div class="datos"><span>Cuotas que faltan</span><span>${fmt(ren.cuotas_pendiente)}</span>
+            <span>Mora</span><span>${fmt(mora)}</span></div>
+          ${mora > 0 ? `<label><span><input type="checkbox" name="perdonar"${ren.es_admin ? "" : " disabled"}> Perdonar la mora (${fmt(mora)})</span></label>
+            ${ren.es_admin ? `<label data-perdonar hidden>Por qué se perdona <input name="motivo_mora" maxlength="500" autocomplete="off"></label>` : `<p class="pista">La mora se cobra entera. Perdonarla lo hace solo el Administrador.</p>`}` : ""}
+          ${ren.con_descuento ? `<label>Descuento por cancelación (opcional, hasta ${fmt(ren.tope_descuento)}${ren.es_admin ? "" : `, el ${esc(String(ren.pct_sin_admin))}% del interés que falta`}) <input name="descuento" inputmode="numeric" autocomplete="off"></label>
+            <label data-desc hidden>Motivo del descuento <input name="motivo_descuento" maxlength="500" autocomplete="off"></label>
+            <p class="pista">El descuento sale solo del interés de las cuotas que no vencieron, nunca del capital ni del seguro.</p>` : ""}
+          <p id="ren-neto" class="pista"></p></fieldset>` : ""}
         <div id="resumen-entrega"></div>
-        <div><button type="submit">Entregar ${fmt(p.monto_aprobado)}</button></div></form>`;
+        <div><button type="submit">${renueva ? "Renovar y entregar" : `Entregar ${fmt(p.monto_aprobado)}`}</button></div></form>`;
     const f = $("#f-entrega-manual");
-    atarReparto(f, () => Number(p.monto_aprobado));
+    if (!renueva) atarReparto(f, () => Number(p.monto_aprobado));
+    const renCobro = () => {
+      if (!renueva) return { cobro: 0, desc: 0, perdona: false };
+      const perdona = Boolean(f.elements.perdonar?.checked);
+      let desc = 0;
+      try {
+        desc = f.elements.descuento?.value ? entero(f.elements.descuento.value) : 0;
+      } catch {
+        desc = 0;
+      }
+      return { cobro: totalViejo - (perdona ? mora : 0) - desc, desc, perdona };
+    };
+    const renPintar = () => {
+      if (!renueva) return;
+      const { cobro, desc, perdona } = renCobro();
+      const dif = Number(p.monto_aprobado) - cobro;
+      f.querySelector("[data-perdonar]")?.toggleAttribute("hidden", !perdona);
+      f.querySelector("[data-desc]")?.toggleAttribute("hidden", !(desc > 0));
+      $("#ren-neto").innerHTML = `Se cobra del anterior: <strong>${fmt(cobro)}</strong>. Se entrega el nuevo: <strong>${fmt(p.monto_aprobado)}</strong>. ${dif >= 0 ? `Sale de la cuenta: <strong>${fmt(dif)}</strong>.` : `El cliente pone la diferencia: <strong>${fmt(-dif)}</strong>.`}`;
+    };
+    if (renueva) {
+      f.addEventListener("input", renPintar);
+      f.addEventListener("change", renPintar);
+      renPintar();
+    }
     let tocado = false;
     const sim = async () => {
       const dia = f.elements.dia?.value ? Number(f.elements.dia.value) : null;
@@ -1069,8 +1138,28 @@ async function vistaPrestamo(pr, opciones = {}) {
     });
     sim().catch(() => {
     });
-    formulario(f, "credito_desembolsar_manual", (fd) => {
+    formulario(f, renueva ? "credito_renovar_entregar" : "credito_desembolsar_manual", (fd) => {
       ultEntrega = ce.leerEntrega(fd);
+      if (renueva) {
+        const { cobro, desc, perdona } = renCobro();
+        if (desc < 0) throw new Error("El descuento no puede ser negativo.");
+        if (desc > Number(ren.tope_descuento)) throw new Error(`El descuento llega hasta ${fmt(ren.tope_descuento)}.${ren.es_admin ? "" : " Para más, lo hace el Administrador."}`);
+        const md2 = String(fd.get("motivo_descuento") ?? "").trim();
+        if (desc > 0 && md2.length < MOTIVO_MIN) throw new Error(`Escribí el motivo del descuento (al menos ${MOTIVO_MIN} letras).`);
+        const mm = String(fd.get("motivo_mora") ?? "").trim();
+        if (perdona && mm.length < MOTIVO_MIN) throw new Error(`Escribí por qué se perdona la mora (al menos ${MOTIVO_MIN} letras).`);
+        if (!(cobro > 0)) throw new Error("No queda nada para cobrar del préstamo anterior: revisá el descuento.");
+        return {
+          prestamo_id: pr,
+          instrumento_id: fd.get("caja"),
+          forma: fd.get("metodo"),
+          importe_cobro: cobro,
+          ...desc > 0 ? { descuento: desc, motivo_descuento: md2 } : {},
+          ...perdona ? { perdonar_mora: true, motivo_mora: mm } : {},
+          entrega: { modo: "manual", primer_pago: String(fd.get("primer")), dia_fijo: fd.get("dia") ? entero(fd.get("dia")) : null },
+          ...ultEntrega.extra
+        };
+      }
       const reparto = leerReparto(fd, Number(p.monto_aprobado));
       return {
         prestamo_id: pr,
@@ -1083,9 +1172,20 @@ async function vistaPrestamo(pr, opciones = {}) {
       const s = await sim();
       if (!s?.ok) throw new Error(s?.error ?? "Revisá la fecha del primer pago.");
       const plazo = avisosPlazo(s);
+      if (renueva) {
+        const ahora = await renovacionDelNuevo(pr);
+        if (!ahora?.abierto || ahora.razon || Number(ahora.cuotas_pendiente) !== Number(ren.cuotas_pendiente) || Number(ahora.mora) !== mora || Number(ahora.tope_descuento) !== Number(ren.tope_descuento)) {
+          await vistaPrestamo(pr);
+          aviso("La deuda del préstamo anterior cambió. Revisá los nuevos importes antes de confirmar.", "error");
+          return false;
+        }
+      }
+      const perdona = Boolean(d.perdonar_mora);
+      const descV = Number(d.descuento ?? 0);
+      const difV = Number(p.monto_aprobado) - Number(d.importe_cobro ?? 0);
       return revisarAntes({
         titulo: "Revisá antes de entregar",
-        alertas: [...ultEntrega.alertas, ...plazo.alertas],
+        alertas: [...ultEntrega.alertas, ...plazo.alertas, ...renueva ? [["El préstamo anterior queda cancelado y se entrega el nuevo, en una sola operación. No se puede anular directamente. Cualquier corrección requiere el procedimiento autorizado.", "ambar"]] : []],
         filas: [
           ["Cliente", clientes.get(p.cliente_id)?.nombre ?? "-"],
           ["Monto a entregar", fmt(s.monto)],
@@ -1095,12 +1195,28 @@ async function vistaPrestamo(pr, opciones = {}) {
           ["Tasa mensual resultante", pct(s.tasa_mensual), plazo.tasaAlta ? "ambar" : void 0],
           ["Primer pago", fecha(s.vencimientos[0]), plazo.pronto ? "ambar" : void 0],
           ["Último pago", fecha(s.vencimientos[s.vencimientos.length - 1])],
-          ...filasSaleDe(d, listaCajas),
+          // Renovar v0.1.1 (dictamen A): la ventana muestra siempre todos los importes, aunque sean cero.
+          ...renueva ? [
+            ["Renueva", refPrestamo(ren.prestamo_viejo), "ambar"],
+            ["Total del préstamo anterior", fmt(totalViejo)],
+            ["Mora original", fmt(mora)],
+            ["Mora cobrada", fmt(perdona ? 0 : mora)],
+            ["Mora perdonada", fmt(perdona ? mora : 0), perdona ? "ambar" : void 0],
+            ...perdona ? [["Por qué se perdona", d.motivo_mora]] : [],
+            ["Descuento", fmt(descV), descV > 0 ? "ambar" : void 0],
+            ...descV > 0 ? [["Motivo del descuento", d.motivo_descuento]] : [],
+            ["Total cobrado", fmt(d.importe_cobro)],
+            ["Capital nuevo", fmt(p.monto_aprobado)],
+            [difV >= 0 ? "Diferencia: sale de la cuenta" : "Diferencia: el cliente pone", fmt(Math.abs(difV))],
+            ["Entra y sale por", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${formaEntrega(d.forma)}`]
+          ] : filasSaleDe(d, listaCajas),
           ...ultEntrega.filas
         ],
-        confirmar: "Entregar"
+        confirmar: renueva ? "Renovar y entregar" : "Entregar"
       });
     });
+  } else if (p.estado === "aprobado" && (await renovacionDelNuevo(pr))?.abierto) {
+    acc.innerHTML = `<p class="alerta a-ambar">Este préstamo renueva a otro que sigue abierto. Por ahora la pantalla renueva entregando un préstamo por valor de cuota; para este, por tasa, va en la próxima versión.</p>`;
   } else if (p.estado === "aprobado") {
     const ce = await controlesEntrega(pr, p.cliente_id, p.monto_aprobado, ag?.estado_json);
     const [cond] = await leer(sb.rpc("condiciones_aprobadas", { p_prestamo_id: pr })).catch(() => []);
@@ -1307,6 +1423,7 @@ async function vistaPrestamo(pr, opciones = {}) {
       recargar
     );
     agregarDevolverPago(pr, recargar);
+    await agregarRenovar(acc, p);
     if (opciones?.cobrar) $("#f-pago").scrollIntoView({ block: "start" });
   }
   if (p.estado === "aprobado" && puede(1)) agregarCierreSinEntrega(acc, p, clientes.get(p.cliente_id)?.nombre ?? "(sin nombre)", recargar);
@@ -1376,6 +1493,31 @@ async function agregarCancelarConDescuento(pr, nombre, opcionesCaja, nombreCaja,
     alertas: [["El préstamo queda cancelado. El descuento queda con tu nombre y el motivo, y no se puede deshacer.", "ambar"]],
     confirmar: "Cancelar con descuento"
   }));
+}
+async function agregarRenovar(acc, p) {
+  if (!puede(3)) return;
+  let r = null;
+  try {
+    [r] = await leer(sb.rpc("renovacion_posible", { p_prestamo_id: p.prestamo_id }));
+  } catch {
+    return;
+  }
+  if (!r || !acc.isConnected) return;
+  if (r.en_curso) {
+    acc.insertAdjacentHTML("beforeend", `<div id="renovar"><strong>Renovar</strong><p class="pista">Ya tiene una renovación en curso: ${esc(refPrestamo(r.en_curso))}.</p>
+      <p><button type="button" class="secundario" id="ir-renovacion">Ver la renovación</button></p></div>`);
+    $("#ir-renovacion").addEventListener("click", () => vistaPrestamo(r.en_curso).catch((err) => aviso(err.message, "error")));
+    return;
+  }
+  if (!r.puede) return;
+  acc.insertAdjacentHTML("beforeend", `<div id="renovar"><strong>Renovar</strong>
+    <p class="pista">Un préstamo nuevo para este cliente que cancela este. Hoy debe ${fmt(Number(r.cuotas_pendiente) + Number(r.mora))}${Number(r.mora) > 0 ? `, con ${fmt(r.mora)} de mora` : ""}.
+      El nuevo pasa por solicitud y aprobación; al entregarlo se cobra este entero en la misma operación.</p>
+    <p><button type="button" class="secundario" id="b-renovar">Renovar</button></p></div>`);
+  $("#b-renovar").addEventListener("click", () => {
+    marcarMenu("prestamos");
+    vistaSolicitud(p.cliente_id, { prestamo_id: p.prestamo_id, cliente_id: p.cliente_id, debe: Number(r.cuotas_pendiente) + Number(r.mora), mora: Number(r.mora) }).catch((err) => aviso(err.message, "error"));
+  });
 }
 function agregarCierreSinEntrega(acc, p, nombre, recargar) {
   acc.insertAdjacentHTML("beforeend", `
@@ -1599,7 +1741,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.60";
+export const VERSION_APP = "0.61";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -1803,7 +1945,7 @@ function htmlNotasSolicitud(n, sol = null) {
 function htmlPuntaje() {
   return `<p class="pista">Todavía no se calcula. Cuando el departamento de riesgo esté activo, acá va a aparecer el puntaje del cliente y la categoría sugerida para decidir.</p>`;
 }
-async function vistaSolicitud(clientePre = null) {
+async function vistaSolicitud(clientePre = null, renueva = null) {
   const clientes = await nombresClientes();
   const activos = [...clientes.values()].filter((c) => c.estado !== "inactivo").sort((a, b) => String(a.nombre ?? "").localeCompare(String(b.nombre ?? ""), "es"));
   contenido.innerHTML = `
@@ -1827,14 +1969,14 @@ async function vistaSolicitud(clientePre = null) {
   const elegir = (cl) => {
     buscar.value = clientes.get(cl)?.nombre ?? "";
     $("#encontrados").innerHTML = "";
-    formularioSolicitud(cl, clientes.get(cl)?.nombre ?? "(sin nombre)").catch((err) => aviso(err.message, "error"));
+    formularioSolicitud(cl, clientes.get(cl)?.nombre ?? "(sin nombre)", renueva && renueva.cliente_id === cl ? renueva : null).catch((err) => aviso(err.message, "error"));
   };
   if (clientePre && clientes.has(clientePre)) elegir(clientePre);
   else buscar.focus();
 }
-async function formularioSolicitud(cl, nombre) {
+async function formularioSolicitud(cl, nombre, renueva = null) {
   const cuerpo = $("#sol-cuerpo");
-  cuerpo.innerHTML = `<h3>Condición de ${esc(nombre)}</h3><div id="condicion"><p class="pista">Leyendo…</p></div>
+  cuerpo.innerHTML = `${renueva ? `<div class="alerta a-ambar" id="sol-renueva"><p><strong>Renueva el préstamo ${esc(refPrestamo(renueva.prestamo_id))}.</strong> Hoy debe ${fmt(renueva.debe)}${Number(renueva.mora) > 0 ? `, con ${fmt(renueva.mora)} de mora` : ""}.</p><p class="pista">El nuevo pasa por aprobación como siempre. Al entregarlo, el anterior se cobra entero en la misma operación (con descuento si corresponde, y la mora se cobra o la perdona el Administrador).</p></div>` : ""}<h3>Condición de ${esc(nombre)}</h3><div id="condicion"><p class="pista">Leyendo…</p></div>
     <form id="f-solicitud" novalidate>
       <h3>Lo que pide</h3>
       <div class="fila">
@@ -1878,7 +2020,7 @@ async function formularioSolicitud(cl, nombre) {
     const mio = ++turno;
     let c = null;
     try {
-      c = await leerCondicion(cl, numero(form.elements.monto.value));
+      c = await leerCondicion(cl, numero(form.elements.monto.value), renueva?.prestamo_id ?? null);
     } catch {
       c = null;
     }
@@ -1949,6 +2091,7 @@ async function formularioSolicitud(cl, nombre) {
       ];
       if (dom) filasSol.push(["El domicilio", extraDom.domicilio_coincide ? "Coincide con la ficha" : `No coincide: ${extraDom.domicilio_nota}`, extraDom.domicilio_coincide ? void 0 : "rojo"]);
       filasSol.push(["CI vista en persona", "Foto y nombre verificados"]);
+      if (renueva) filasSol.push(["Renueva", `${refPrestamo(renueva.prestamo_id)} (hoy debe ${fmt(renueva.debe)})`, "ambar"]);
       const alertasSol = [];
       if (dom && !extraDom.domicilio_coincide) alertasSol.push(["Con el domicilio que no coincide, la entrega queda frenada y no se exceptúa.", "rojo"]);
       if (!await revisarAntes({ titulo: "Revisá la solicitud", filas: filasSol, alertas: alertasSol, confirmar: "Guardar la solicitud" })) return;
@@ -1970,7 +2113,8 @@ async function formularioSolicitud(cl, nombre) {
           verif_ci_foto: true,
           verif_ci_nombre: true,
           ...extraDom,
-          ...Object.keys(notas).length ? { notas } : {}
+          ...Object.keys(notas).length ? { notas } : {},
+          ...renueva ? { renueva_prestamo_id: renueva.prestamo_id } : {}
         }
       };
       guardarPendiente(pendiente);
@@ -2135,6 +2279,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
   let margen = null;
   let estadoCl = null;
   let situacion = [];
+  const renSol = sol ? await renovacionDelNuevo(sol.prestamo_id) : null;
   const enDomicilio = () => {
     if (sol) return sol.en_domicilio === false ? false : sol.en_domicilio === true ? true : null;
     const v = form.querySelector("input[name=domicilio]:checked")?.value;
@@ -2157,7 +2302,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       return;
     }
     try {
-      estadoCl = await estadoOtorgamiento(cl);
+      estadoCl = sinElViejo(await estadoOtorgamiento(cl), renSol);
     } catch {
       estadoCl = null;
     }
@@ -2180,7 +2325,7 @@ async function vistaNuevoPrestamo(clientePre, sol = null) {
       return;
     }
     try {
-      margen = await margenCliente(cl, sol?.prestamo_id ?? null);
+      margen = await margenCliente(cl, sol?.prestamo_id ?? null, renSol?.abierto ? renSol.prestamo_viejo : null);
     } catch {
       caja.innerHTML = `<p class="alerta a-ambar">No se pudo leer cuánto tiene el cliente en la calle.</p>`;
       return;
