@@ -591,6 +591,75 @@ function atarFormaCuenta(form) {
   selF.addEventListener("change", pintar);
   pintar();
 }
+const MAX_PARTES = 3;
+function htmlReparto(conSaldo = true) {
+  const fila = (i) => `<div class="fila parte-reparto" data-parte="${i}">
+      <label>Cuenta ${i} <select name="rep_caja_${i}"><option value="">${i === 3 ? "(sin tercera cuenta)" : "Elegí la cuenta"}</option>${CUENTAS.filter((c) => c.activa && c.tipo).map((c) => `<option value="${esc(c.id)}">${esc(c.nombre)}${conSaldo ? ` (hay ${fmt(c.saldo)})` : ""}</option>`).join("")}</select></label>
+      <label>Forma <select name="rep_forma_${i}"></select></label>
+      <label>Monto <input name="rep_monto_${i}" inputmode="numeric" autocomplete="off"></label></div>`;
+  return `<label><span><input type="checkbox" name="repartir"> Repartir en 2 o 3 cuentas</span></label>
+    <div class="reparto" hidden>${[1, 2, 3].map(fila).join("")}<p class="pista" id="suma-reparto"></p></div>`;
+}
+function atarReparto(form, total) {
+  const casilla = form.elements.repartir;
+  const caja = form.querySelector(".reparto");
+  const sueltos = () => [
+    form.elements.caja?.closest("label"),
+    (form.elements.metodo ?? form.elements.forma)?.closest("label"),
+    form.querySelector(".pista-forma")
+  ].filter(Boolean);
+  const formas = (i) => {
+    const c = CUENTAS.find((x) => x.id === form.elements[`rep_caja_${i}`].value);
+    const sel = form.elements[`rep_forma_${i}`];
+    const antes = sel.value;
+    sel.innerHTML = (c ? FORMAS.filter(([k]) => c.formas.includes(k)) : []).map(([k, t]) => `<option value="${k}">${t}</option>`).join("");
+    if ([...sel.options].some((o) => o.value === antes)) sel.value = antes;
+  };
+  const suma = () => {
+    const t = total();
+    const s = [1, 2, 3].reduce((a, i) => a + (Number(String(form.elements[`rep_monto_${i}`].value).replace(/\D/g, "")) || 0), 0);
+    const falta = t - s;
+    const lugar = form.querySelector("#suma-reparto");
+    lugar.textContent = `Suman ${fmt(s)} de ${fmt(t)}${falta > 0 ? `: faltan ${fmt(falta)}` : falta < 0 ? `: sobran ${fmt(-falta)}` : "."}`;
+    lugar.className = falta === 0 ? "pista" : "alerta a-ambar";
+  };
+  casilla.addEventListener("change", () => {
+    caja.hidden = !casilla.checked;
+    for (const el of sueltos()) el.hidden = casilla.checked;
+    if (form.elements.caja) form.elements.caja.required = !casilla.checked;
+    suma();
+  });
+  for (const i of [1, 2, 3]) {
+    form.elements[`rep_caja_${i}`].addEventListener("change", () => {
+      formas(i);
+      suma();
+    });
+    formas(i);
+  }
+  form.addEventListener("input", () => {
+    if (casilla.checked) suma();
+  });
+}
+function leerReparto(fd, total) {
+  if (fd.get("repartir") !== "on") return null;
+  const partes = [];
+  for (let i = 1; i <= MAX_PARTES; i++) {
+    const inst = fd.get(`rep_caja_${i}`);
+    const montoTxt = String(fd.get(`rep_monto_${i}`) ?? "").trim();
+    if (!inst && !montoTxt) continue;
+    if (!inst) throw new Error(`Elegí la cuenta ${i} o borrá su monto.`);
+    if (!/^[0-9.]+$/.test(montoTxt)) throw new Error(`Revisá el monto de la cuenta ${i} (solo números, sin decimales).`);
+    const monto = entero(montoTxt);
+    if (!(monto >= 1)) throw new Error(`El monto de la cuenta ${i} tiene que ser 1 o más.`);
+    if (partes.some((x) => x.instrumento_id === inst)) throw new Error("La misma cuenta está dos veces: juntá esas partes.");
+    partes.push({ instrumento_id: inst, monto, forma: fd.get(`rep_forma_${i}`) });
+  }
+  if (partes.length < 2) throw new Error("Para repartir, completá 2 o 3 cuentas con su monto (con una sola, sacá la casilla Repartir).");
+  const s = partes.reduce((a, x) => a + x.monto, 0);
+  if (s !== total) throw new Error(`Las partes suman ${fmt(s)} y tienen que sumar ${fmt(total)}.`);
+  return partes;
+}
+const filasSaleDe = (d, listaCajas, titulo = "Sale de") => d.reparto ? d.reparto.map((x, i) => [i === 0 ? `${titulo} (repartido)` : "", `${listaCajas.find((c) => c.id === x.instrumento_id)?.nombre ?? "Cuenta"}, ${formaEntrega(x.forma)}: ${fmt(x.monto)}`]) : [[titulo, `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${formaEntrega(d.metodo_entrega ?? d.forma)}`]];
 const ESTADOS = {
   solicitado: "Solicitado",
   aprobado: "Aprobado",
@@ -972,9 +1041,11 @@ async function vistaPrestamo(pr, opciones = {}) {
           <label>Sale de <select name="caja" required>${opcionesCaja}</select></label>
           <label>Entrega <select name="metodo"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option><option value="deposito">Depósito</option><option value="giro">Giro</option></select></label>
         </div>
+        ${htmlReparto()}
         <div id="resumen-entrega"></div>
         <div><button type="submit">Entregar ${fmt(p.monto_aprobado)}</button></div></form>`;
     const f = $("#f-entrega-manual");
+    atarReparto(f, () => Number(p.monto_aprobado));
     let tocado = false;
     const sim = async () => {
       const dia = f.elements.dia?.value ? Number(f.elements.dia.value) : null;
@@ -1000,10 +1071,10 @@ async function vistaPrestamo(pr, opciones = {}) {
     });
     formulario(f, "credito_desembolsar_manual", (fd) => {
       ultEntrega = ce.leerEntrega(fd);
+      const reparto = leerReparto(fd, Number(p.monto_aprobado));
       return {
         prestamo_id: pr,
-        instrumento_id: fd.get("caja"),
-        metodo_entrega: fd.get("metodo"),
+        ...reparto ? { reparto } : { instrumento_id: fd.get("caja"), metodo_entrega: fd.get("metodo") },
         primer_pago: String(fd.get("primer")),
         dia_fijo: fd.get("dia") ? entero(fd.get("dia")) : null,
         ...ultEntrega.extra
@@ -1024,7 +1095,7 @@ async function vistaPrestamo(pr, opciones = {}) {
           ["Tasa mensual resultante", pct(s.tasa_mensual), plazo.tasaAlta ? "ambar" : void 0],
           ["Primer pago", fecha(s.vencimientos[0]), plazo.pronto ? "ambar" : void 0],
           ["Último pago", fecha(s.vencimientos[s.vencimientos.length - 1])],
-          ["Sale de", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${formaEntrega(d.metodo_entrega)}`],
+          ...filasSaleDe(d, listaCajas),
           ...ultEntrega.filas
         ],
         confirmar: "Entregar"
@@ -1048,8 +1119,17 @@ async function vistaPrestamo(pr, opciones = {}) {
           <label>Comisión de envío <input name="comision" inputmode="numeric" value="0"></label>
         </div>
         <label data-cambio${cond ? " hidden" : ""}>Motivo del cambio (autorización del Administrador) <input name="aut_cambio" maxlength="300" autocomplete="off"></label>
+        ${htmlReparto()}
         <div><button type="submit">Entregar ${fmt(p.monto_aprobado)}</button></div></form>`;
     const fDes = $("#f-desembolso");
+    const totalSale = () => {
+      try {
+        return Number(p.monto_aprobado) + (entero(fDes.elements.comision.value || 0) || 0);
+      } catch {
+        return Number(p.monto_aprobado);
+      }
+    };
+    atarReparto(fDes, totalSale);
     const leerTasa = (fd) => Number(String(fd.get("tasa")).replace(",", ".")) / 100;
     const hayCambio = (fd) => !cond || Math.round(leerTasa(fd) * 1e6) !== Math.round(tasaAprobada * 1e6) || fd.get("frecuencia") !== cond.frecuencia;
     fDes.addEventListener("input", () => {
@@ -1072,13 +1152,14 @@ async function vistaPrestamo(pr, opciones = {}) {
           alertas: [...ultEntrega.alertas, [cond ? "La tasa o la frecuencia no son las aprobadas: va con la autorización del Administrador." : "La aprobación no guardó la tasa ni la frecuencia: va con la autorización del Administrador.", "ambar"]]
         };
       }
+      const comision = entero(fd.get("comision") || 0);
+      const reparto = leerReparto(fd, Number(p.monto_aprobado) + comision);
       return {
         prestamo_id: pr,
-        instrumento_id: fd.get("caja"),
+        ...reparto ? { reparto } : { instrumento_id: fd.get("caja"), metodo_entrega: fd.get("metodo") },
         tasa,
         frecuencia: fd.get("frecuencia"),
-        metodo_entrega: fd.get("metodo"),
-        comision_envio: entero(fd.get("comision") || 0),
+        comision_envio: comision,
         ...ultEntrega.extra
       };
     }, () => vistaPrestamo(pr, { ticket: true }), async (d) => {
@@ -1118,7 +1199,7 @@ async function vistaPrestamo(pr, opciones = {}) {
             ["Último pago", fecha(s.vencimientos[s.vencimientos.length - 1])]
           ] : [["Frecuencia", FRECUENCIA[d.frecuencia] ?? d.frecuencia]],
           ...d.comision_envio ? [["Comisión de envío", fmt(d.comision_envio)]] : [],
-          ["Sale de", `${listaCajas.find((c) => c.id === d.instrumento_id)?.nombre ?? "Caja"}, ${formaEntrega(d.metodo_entrega)}`],
+          ...filasSaleDe(d, listaCajas),
           ...ultEntrega.filas
         ],
         alertas,
@@ -1144,6 +1225,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         <label>Forma de pago ${selectForma()}</label>
         <label>Entra a <select name="caja" required>${opcionesCaja}</select></label>
         <label>Importe que entrega el cliente <input name="importe" inputmode="numeric" value="${sugerido || ""}" required></label>
+        ${htmlReparto(false)}
         ${c && Number(c.mora) > 0 && puede(2) ? `<details><summary>Exonerar mora (Supervisor hasta la mitad; más, el Administrador)</summary>
           <label>Monto a exonerar <input name="exonerada" inputmode="numeric" autocomplete="off"></label>
           <label>Motivo <input name="motivo" maxlength="500" autocomplete="off"></label>
@@ -1155,6 +1237,14 @@ async function vistaPrestamo(pr, opciones = {}) {
           <p class="pista">${p.estado === "en_negociacion" ? "Está en negociación: si paga solo una parte, hay que anotar la excusa que dio." : "Si paga menos que la cuota, o quedan cuotas vencidas sin pagar, es un pago parcial: hay que anotar la excusa que dio."} Queda en el pago con tu nombre.</p></fieldset>
         <div><button type="submit">Registrar pago</button></div></form>`;
     const nombre = clientes.get(p.cliente_id)?.nombre ?? "-";
+    const importeDe = (v) => {
+      try {
+        return entero(String(v ?? "").trim() || 0) || 0;
+      } catch {
+        return 0;
+      }
+    };
+    atarReparto($("#f-pago"), () => importeDe($("#f-pago").elements.importe.value));
     formulario($("#f-pago"), "pago_registrar", (fd) => {
       const exTxt = String(fd.get("exonerada") ?? "").trim();
       const exonerada = exTxt ? entero(exTxt) : 0;
@@ -1167,11 +1257,12 @@ async function vistaPrestamo(pr, opciones = {}) {
       if (excusa && !EXCUSAS_PARCIAL[excusa]) throw new Error("Esa excusa no está en la lista.");
       if (!excusa && detalle) throw new Error("Escribiste un detalle sin elegir la excusa.");
       if (excusa === "OTRA" && detalle.length < MOTIVO_MIN) throw new Error(`Con «Otra», escribí cuál fue la excusa (al menos ${MOTIVO_MIN} letras).`);
+      const importe = entero(fd.get("importe"));
+      const reparto = leerReparto(fd, importe);
       return {
         prestamo_id: pr,
-        instrumento_id: fd.get("caja"),
-        forma: fd.get("forma"),
-        importe: entero(fd.get("importe")),
+        ...reparto ? { reparto } : { instrumento_id: fd.get("caja"), forma: fd.get("forma") },
+        importe,
         ...exonerada ? { mora_exonerada: exonerada, motivo_exoneracion: motivo } : {},
         ...excusa ? { excusa, ...detalle ? { excusa_detalle: detalle } : {} } : {}
       };
@@ -1187,11 +1278,7 @@ async function vistaPrestamo(pr, opciones = {}) {
       else if (res?.estado === "vencido") partes.push("Sigue vencido: todavía no está al día.");
       aviso(partes.join(" "), res?.estado === "vencido" || Number(res?.mora_pendiente) > 0 ? "atencion" : "ok");
     }, async (d) => {
-      const filas = [
-        ["Cliente", nombre],
-        ["Importe", fmt(d.importe)],
-        ["Entra a", `${listaCajas.find((x) => x.id === d.instrumento_id)?.nombre ?? "Caja"}, ${formaEntrega(d.forma)}`]
-      ];
+      const filas = [["Cliente", nombre], ["Importe", fmt(d.importe)], ...filasSaleDe(d, listaCajas, "Entra a")];
       const alertas = [];
       if (c && atraso) filas.push(["Mora de hoy", c.en_gracia ? "0 (en gracia)" : fmt(c.mora)]);
       if (d.mora_exonerada) {
@@ -1512,7 +1599,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.59";
+export const VERSION_APP = "0.60";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
@@ -4240,9 +4327,10 @@ function textoEspacio(e) {
   if (e.estado === "aviso") return `<p class="alerta a-ambar">El espacio para fotos está al ${pct2}%. Al ${e.freno_pct}% se frenan las cargas nuevas.</p>`;
   return `<p class="pista">Espacio usado: ${pct2}% (${fmt(Math.round(Number(e.usado ?? 0) / 1024))} KB de ${fmt(Math.round(Number(e.limite ?? 0) / 1048576))} MB).</p>`;
 }
-const filaComprobante = (m, conCliente = true) => `<tr class="clic" data-cmd="${esc(m.command_id)}">
+const parteDe = (m) => Number(m.partes ?? 1) > 1 ? `<br><span class="pista-chica">Parte en ${esc(m.cuenta ?? "otra cuenta")} (${m.partes} partes con foto)</span>` : "";
+const filaComprobante = (m, conCliente = true) => `<tr class="clic" data-cmd="${esc(m.command_id)}" data-inst="${esc(m.instrumento_id ?? "")}">
   <td>${esc(fecha(m.fecha))}${conCliente ? `<br><span class="pista-chica">${esc(m.cliente ?? "-")}</span>` : ""}</td>
-  <td>${esc(NOMBRE_MOV[m.movimiento] ?? m.movimiento)}<br><span class="pista-chica">${esc(NOMBRE_FORMA[m.forma] ?? m.forma)}</span></td>
+  <td>${esc(NOMBRE_MOV[m.movimiento] ?? m.movimiento)}<br><span class="pista-chica">${esc(NOMBRE_FORMA[m.forma] ?? m.forma)}</span>${parteDe(m)}</td>
   <td class="n">${fmt(m.monto)}</td>
   <td>${m.comprobante_id ? `<span class="t-verde">Con foto</span>` : `<span class="t-ambar">Falta</span>`}</td></tr>`;
 const tablaComprobantes = (l, conCliente = true) => `<table><thead><tr><th>Fecha</th><th>Movimiento</th><th class="n">Monto</th><th>Foto</th></tr></thead>
@@ -4260,15 +4348,15 @@ async function vistaComprobantes(todos = false) {
   $("#volver").addEventListener("click", () => mostrar("inicio"));
   $("#c-faltan").addEventListener("click", () => vistaComprobantes(false).catch((err) => aviso(err.message, "error")));
   $("#c-todos").addEventListener("click", () => vistaComprobantes(true).catch((err) => aviso(err.message, "error")));
-  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaComprobante(tr.dataset.cmd, () => vistaComprobantes(todos)).catch((err) => aviso(err.message, "error"))));
+  contenido.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaComprobante(tr.dataset.cmd, () => vistaComprobantes(todos), tr.dataset.inst || null).catch((err) => aviso(err.message, "error"))));
 }
-async function vistaComprobante(cmd, volver) {
+async function vistaComprobante(cmd, volver, inst = null) {
   const [todos, historial, e] = await Promise.all([
     leer(sb.rpc("comprobantes_movimientos")),
-    leer(sb.rpc("comprobantes_de_movimiento", { p_command_id: cmd })),
+    leer(inst ? sb.rpc("comprobantes_de_parte", { p_command_id: cmd, p_instrumento_id: inst }) : sb.rpc("comprobantes_de_movimiento", { p_command_id: cmd })),
     leerEspacioComp()
   ]);
-  const m = todos.find((x) => x.command_id === cmd);
+  const m = todos.find((x) => x.command_id === cmd && (!inst || x.instrumento_id === inst));
   if (!m) {
     aviso("No se encontró ese movimiento.", "error");
     return volver();
@@ -4277,7 +4365,7 @@ async function vistaComprobante(cmd, volver) {
   const n = historial.length;
   const reemplazo = n > 0;
   const puede2 = Boolean(e?.puede_cargar) && n < max;
-  const porQue = !e?.rol ? "Cargan comprobantes el Administrador, el Supervisor y el Operador." : !e?.segundo_factor ? "Para cargar hace falta el segundo factor. Volvé a entrar." : e?.estado === "lleno" ? "El espacio para fotos está lleno: no se cargan fotos nuevas." : n >= max ? `Este movimiento ya tiene ${max} fotos (la primera y dos reemplazos). No se aceptan más.` : "";
+  const porQue = !e?.rol ? "Cargan comprobantes el Administrador, el Supervisor y el Operador." : !e?.segundo_factor ? "Para cargar hace falta el segundo factor. Volvé a entrar." : e?.estado === "lleno" ? "El espacio para fotos está lleno: no se cargan fotos nuevas." : n >= max ? `${Number(m.partes ?? 1) > 1 ? "Esta parte" : "Este movimiento"} ya tiene ${max} fotos (la primera y dos reemplazos). No se aceptan más.` : "";
   const quien2 = (h) => h.es_vos ? "Vos" : h.correo ?? (h.rol ? `Otro usuario (${h.rol})` : "Otro usuario");
   contenido.innerHTML = `
     <p><button class="secundario" id="volver">← Volver</button></p>
@@ -4286,11 +4374,13 @@ async function vistaComprobante(cmd, volver) {
       <span>Cliente</span><span>${esc(m.cliente ?? "-")}</span>
       <span>Fecha</span><span>${esc(fecha(m.fecha))}</span>
       <span>Forma</span><span>${esc(NOMBRE_FORMA[m.forma] ?? m.forma)}</span>
-      <span>Monto</span><span>${fmt(m.monto)}</span>
+      ${m.cuenta ? `<span>Cuenta</span><span>${esc(m.cuenta)}</span>` : ""}
+      <span>Monto${Number(m.partes ?? 1) > 1 ? " de esta parte" : ""}</span><span>${fmt(m.monto)}</span>
       ${m.vence_el ? `<span>Se guarda hasta</span><span>${esc(fecha(m.vence_el))}</span>` : ""}
     </div>
     ${m.prestamo_id ? `<p><button type="button" class="secundario" id="c-prestamo">Ver el préstamo</button></p>` : ""}
     <h3>Foto</h3>
+    ${Number(m.partes ?? 1) > 1 ? `<p class="pista">Este movimiento se repartió: cada parte con transferencia, depósito o giro lleva su propia foto. Esta es la de ${esc(m.cuenta ?? "esta cuenta")}.</p>` : ""}
     <div id="c-foto">${m.comprobante_id ? `<p class="pista">Leyendo la foto…</p>` : `<p class="alerta a-ambar">Falta la foto del comprobante.</p>`}</div>
     ${n > 1 ? `<h3>Historial de fotos</h3><ul class="historial">${historial.map((h) => `<li>
       <strong>${h.vigente ? "Vigente" : "Reemplazada"}</strong> · ${esc(fechaHora(h.registrado_en))} · ${esc(quien2(h))}
@@ -4313,7 +4403,7 @@ async function vistaComprobante(cmd, volver) {
   contenido.querySelectorAll("[data-ver]").forEach((b) => b.addEventListener("click", () => abrirFotoComprobante(b.dataset.ver)));
   const form = $("#c-form");
   if (!form) return;
-  const clave = `${cmd}`;
+  const clave = `${cmd}|${m.instrumento_id ?? ""}`;
   form.querySelector("[name=foto]").addEventListener("change", async () => {
     const boton = $("#c-guardar");
     boton.disabled = true;
@@ -4341,24 +4431,31 @@ async function vistaComprobante(cmd, volver) {
     if (reemplazo && motivo.length < MOTIVO_MIN) return aviso(`Escribí el motivo del reemplazo (al menos ${MOTIVO_MIN} letras).`, "error");
     boton.disabled = true;
     try {
-      await guardarComprobante(e?.negocio, cmd, c, motivo);
+      await guardarComprobante(e?.negocio, cmd, c, motivo, m.instrumento_id ?? null);
       cargaComprobante.delete(clave);
       aviso(reemplazo ? "Foto reemplazada. La anterior quedó en el historial." : "Comprobante guardado.");
-      await vistaComprobante(cmd, volver);
+      await vistaComprobante(cmd, volver, m.instrumento_id ?? null);
     } catch (err) {
       aviso(err.message, "error");
       boton.disabled = false;
     }
   });
 }
-async function guardarComprobante(negocio, cmd, c, motivo) {
+async function guardarComprobante(negocio, cmd, c, motivo, inst = null) {
   if (!negocio) throw new Error("No se pudo saber el negocio de la sesión. Volvé a entrar.");
   const ruta = `${negocio}/${c.sha}.jpg`;
   const { error: errSubir } = await sb.storage.from("comprobantes").upload(ruta, c.blob, { contentType: "image/jpeg", upsert: false });
   if (errSubir && !/exist|duplicate/i.test(`${errSubir.message} ${errSubir.error ?? ""} ${errSubir.statusCode ?? ""}`)) {
     throw new Error(/row-level|policy|security/i.test(errSubir.message ?? "") ? "No se pudo subir la foto: falta permiso, segundo factor o espacio." : `No se pudo subir la foto: ${errSubir.message}`);
   }
-  const { data, error } = await sb.rpc("registrar_comprobante", {
+  const { data, error } = inst ? await sb.rpc("registrar_comprobante_parte", {
+    p_command_id: cmd,
+    p_instrumento_id: inst,
+    p_sha256: c.sha,
+    p_bytes: c.blob.size,
+    p_motivo: motivo,
+    p_registro_id: c.registro
+  }) : await sb.rpc("registrar_comprobante", {
     p_command_id: cmd,
     p_sha256: c.sha,
     p_bytes: c.blob.size,
@@ -4406,7 +4503,7 @@ async function cargarComprobantesPrestamo(pr) {
     return;
   }
   lugar.innerHTML = tablaComprobantes(filas, false);
-  lugar.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaComprobante(tr.dataset.cmd, () => vistaPrestamo(pr)).catch((err) => aviso(err.message, "error"))));
+  lugar.querySelectorAll("tr.clic").forEach((tr) => tr.addEventListener("click", () => vistaComprobante(tr.dataset.cmd, () => vistaPrestamo(pr), tr.dataset.inst || null).catch((err) => aviso(err.message, "error"))));
 }
 async function vistaRetiros() {
   await cargarNombres();
