@@ -1327,7 +1327,16 @@ async function vistaPrestamo(pr, opciones = {}) {
   } else if (COBRABLES.includes(p.estado)) {
     const c = await cobroDe(pr);
     const atraso = c && Number(c.dias_atraso) > 0;
-    const sugerido = c ? aPagarHoy(c) : Number(par?.cuota_red ?? par?.cuota ?? 0);
+    let cierre = null;
+    try {
+      [cierre] = await leer(sb.rpc("para_cerrar_prestamo", { p_prestamo_id: pr }));
+    } catch {
+      cierre = null;
+    }
+    const paraCerrar = cierre && Number(cierre.total) > 0 ? Number(cierre.total) : null;
+    const sugeridoBase = c ? aPagarHoy(c) : Number(par?.cuota_red ?? par?.cuota ?? 0);
+    const menosQueCuota = paraCerrar !== null && (!(sugeridoBase > 0) || sugeridoBase > paraCerrar);
+    const sugerido = menosQueCuota ? paraCerrar : sugeridoBase;
     acc.innerHTML = `
       <form id="f-pago"><strong>Registrar pago de hoy</strong>
         ${c ? `<div class="datos">
@@ -1338,6 +1347,7 @@ async function vistaPrestamo(pr, opciones = {}) {
         </div>
         ${atraso && c.modo === "frances" && Number(c.mora) > 0 ? `<p class="pista">Con mora, este cobro lo registra un Supervisor o el Administrador. La mora se cobra entera o se exonera una parte con motivo.</p>` : ""}
         ${atraso && c.modo === "manual" && Number(c.mora) > 0 ? `<p class="pista">El pago cubre primero lo vencido, después la mora y después el resto. Lo que falte de mora queda pendiente.</p>` : ""}` : `<p class="alerta a-ambar">No se pudo leer lo que toca pagar hoy. La base controla igual al registrar.</p>`}
+        ${paraCerrar !== null ? `<p class="pista" id="para-cerrar">Para cerrar el préstamo hoy: <strong>${fmt(paraCerrar)}</strong>${Number(cierre.mora) > 0 ? ` (con ${fmt(cierre.mora)} de mora)` : ""}. Es lo máximo que se puede cobrar.${menosQueCuota ? " Le queda menos de lo que se cobraría: el importe propuesto cierra el préstamo." : ""}</p>` : ""}
         <label>Forma de pago ${selectForma()}</label>
         <label>Entra a <select name="caja" required>${opcionesCaja}</select></label>
         <label>Importe que entrega el cliente <input name="importe" inputmode="numeric" value="${sugerido || ""}" required></label>
@@ -1374,6 +1384,9 @@ async function vistaPrestamo(pr, opciones = {}) {
       if (!excusa && detalle) throw new Error("Escribiste un detalle sin elegir la excusa.");
       if (excusa === "OTRA" && detalle.length < MOTIVO_MIN) throw new Error(`Con «Otra», escribí cuál fue la excusa (al menos ${MOTIVO_MIN} letras).`);
       const importe = entero(fd.get("importe"));
+      if (paraCerrar !== null && importe > paraCerrar - exonerada) {
+        throw new Error(`El importe pasa lo que falta para cerrar el préstamo: hoy son ${fmt(paraCerrar - exonerada)}.`);
+      }
       const reparto = leerReparto(fd, importe);
       return {
         prestamo_id: pr,
@@ -1741,7 +1754,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.61";
+export const VERSION_APP = "0.62";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
