@@ -1413,15 +1413,19 @@ async function vistaPrestamo(pr, opciones = {}) {
       if (d.mora_exonerada) {
         filas.push(["Mora exonerada", fmt(d.mora_exonerada), "ambar"], ["Motivo", d.motivo_exoneracion]);
       }
-      const pareceParcial = p.estado === "en_negociacion" ? null : c && aPagarHoy(c) > 0 ? d.importe + (d.mora_exonerada ?? 0) < aPagarHoy(c) : null;
+      const entrega = d.importe + (d.mora_exonerada ?? 0);
+      const cierra = paraCerrar !== null && entrega >= paraCerrar;
+      const meta = c && aPagarHoy(c) > 0 ? paraCerrar !== null ? Math.min(aPagarHoy(c), paraCerrar) : aPagarHoy(c) : null;
+      if (cierra) filas.push(["Cierra el préstamo", "Sí, es lo que falta hoy"]);
+      const pareceParcial = p.estado === "en_negociacion" ? null : meta !== null ? entrega < meta : null;
       if (d.excusa) {
         filas.push(["Pago parcial, excusa", EXCUSAS_PARCIAL[d.excusa], "ambar"]);
         if (d.excusa_detalle) filas.push(["Detalle", d.excusa_detalle]);
         alertas.push([p.estado === "en_negociacion" ? "Si este pago cancela el préstamo, la base lo frena: en ese caso va sin excusa." : "Si este pago completa la cuota, deja al día o cancela el préstamo, la base lo frena: en ese caso va sin excusa.", "ambar"]);
       } else if (pareceParcial) {
-        alertas.push([`Parece un pago parcial (menos de ${fmt(aPagarHoy(c))}): sin la excusa del cliente, la base no lo registra. Volvé y elegila.`, "ambar"]);
+        alertas.push([`Parece un pago parcial (menos de ${fmt(meta)}): sin la excusa del cliente, la base no lo registra. Volvé y elegila.`, "ambar"]);
       }
-      if (c && atraso && d.importe + (d.mora_exonerada ?? 0) < aPagarHoy(c)) {
+      if (c && atraso && !cierra && entrega < aPagarHoy(c)) {
         alertas.push([`No alcanza para quedar al día (${fmt(aPagarHoy(c))}): el préstamo sigue atrasado.`, "ambar"]);
       }
       return revisarAntes({ titulo: "Revisá el pago", filas, alertas, confirmar: "Registrar pago" });
@@ -1754,7 +1758,7 @@ async function cargarGestiones(pr) {
     <span class="pista">${esc(fechaHora(g.creado_en))} · ${esc(g.quien ?? "-")}</span>
     ${g.nota ? `<span class="pista">${esc(g.nota)}</span>` : ""}</li>`).join("")}</ul>`;
 }
-export const VERSION_APP = "0.62";
+export const VERSION_APP = "0.63";
 const PLAZO_RETIRO_HORAS = 72;
 const MINUTOS_EN_LINEA = 5;
 const FORMA_ENTREGA = { efectivo: "efectivo", transferencia: "transferencia", deposito: "depósito", giro: "giro" };
